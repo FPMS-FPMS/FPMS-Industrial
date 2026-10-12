@@ -125,6 +125,34 @@ recommendation from their Chief Operating Officer:
 > their age."*
 > — Julie Gendron, Chief Operating Officer, RobotShop Inc.
 
+## Orange Pi — Official Sponsor
+
+<p align="center">
+  <a href="https://www.orangepi.org/">
+    <img src="https://avatars.githubusercontent.com/u/10287101?v=4" width="150" alt="Orange Pi logo">
+  </a>
+</p>
+
+> **“FPMS and Team Canada are proudly supported by Orange Pi, whose high-performance computing platforms help power our autonomous wildfire robotics system.”**
+
+Orange Pi / Shenzhen Xunlong Software Co., Limited has approved sponsorship support for FPMS for the **WRO International Final**.
+
+The sponsored development package includes:
+
+- **Orange Pi 5B — 16GB RAM + 256GB eMMC**
+- **Orange Pi 5 MAX — 16GB RAM**
+- **4 × camera modules**
+- **256GB eMMC module**
+- **5V / 4A** and **5V / 5A** power supplies
+
+FPMS uses Orange Pi computing in our robotics development workflow for work including **ROS 2, autonomous navigation, LiDAR processing, computer vision, sensor processing, mission logic, and aerial-platform development**.
+
+Orange Pi also approved this international acknowledgement:
+
+> **“We would like to thank Orange Pi for supporting FPMS and Team Canada on our journey to the World Robot Olympiad International Final. Orange Pi technology plays an important role in the computing and autonomous robotics behind our system.”**
+
+🔗 [Orange Pi](https://www.orangepi.org/)
+
 ## Supporting the project
 
 FPMS is built and funded by two students and their families. Component support, technical
