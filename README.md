@@ -81,7 +81,8 @@ numerical stability across frame rates. Full method: [flight simulator](docs/dro
 - [Navigation](docs/rovers/NAVIGATION.md) — route planning, obstacle avoidance, and why the IMU is not trusted
 - [Calibration](docs/rovers/CALIBRATION.md) — every measured constant, and the method behind it
 - [Operator dashboard](docs/rovers/DASHBOARD.md) — the on-vehicle interface, with live screenshots
-- [Rover 2 source](software/rover2/fpms_phase6.py) — the complete navigation program
+- [R1 code](software/rover1/) — Rover 1 ROS 2 stack (navigation, perception, water, ground station)
+- [R2 code](software/rover2/) — Rover 2 ROS 2 stack (navigation, perception, water)
 
 **Aerial platform — FPMS-AS1 "Manta"**
 - [Aircraft overview](docs/drone/README.md) — Y3 tiltrotor VTOL flying wing

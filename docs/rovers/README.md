@@ -67,7 +67,7 @@ mission workflow.
 - **[Dashboard](DASHBOARD.md)** — the on-vehicle operator interface, with live
   screenshots.
 
-Source: [`software/rover2/fpms_phase6.py`](../../software/rover2/fpms_phase6.py)
+Source: [R1 code](../../software/rover1/) · [R2 code](../../software/rover2/)
 
 ## Rover 2 at a glance
 
