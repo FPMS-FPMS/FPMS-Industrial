@@ -1,195 +1,217 @@
-#!/usr/bin/env python3
-"""panel_lidar - LIDAR panel backend for Rover 1.
+"""panel_lidar - Rover 2 MAP: fixed world, the rover moves on it.
 
-This backend deliberately does almost nothing, and that is the design.
+The Google-Maps contract: the arena, HOME, M1, M2, the obstacle and the
+recorded landmarks are drawn at FIXED arena coordinates and never move; the
+rover's footprint moves across them at its live pose, and the live scan is
+drawn in the same frame so the walls line up.
 
-WHY THE SCAN DOES NOT COME THROUGH HERE
-----------------------------------------
-A full 360-point scan is ~6 KB of JSON at 10 Hz. Panel state is merged into
-the SSE snapshot that goes to every attached client on every tick, and this
-codebase has already been burned by exactly that: the panels dict once made up
-96% of a 211 KB frame and cost 11x more CPU per viewer (see the SAMPLE_HZ note
-in cortex_core.py). Routing the scan through here would rebuild that problem.
+Pose comes from the rover's own node (fpms_rover2/scripts/fpms_pose.py):
+wheel odometry corrected against fixed landmarks, on /rover/arena_pose. The
+browser reads it - and the scan - straight from rosbridge; this backend only
+supplies the fixed geometry and runs the two actions that need a shell on the
+rover. Mission buttons go through the Mission panel (start/stop), so there is
+ONE place a mission can be started and one lock.
 
-So the browser fetches the scan STRAIGHT from the rover's bridge, the same
-reasoning panel_rover.js uses for rosbridge: the rover already speaks a
-protocol the page can consume, and a proxy hop would add latency and a copy
-for no gain. This panel's whole job is to hand the frontend the URL, so the
-address lives in exactly one place.
-
-The scanner is an LDROBOT D500 on the CP2102 bridge. Frame format was
-confirmed against live hardware on 2026-09-10 by CRC: 419 frames, 0 rejects.
+Previous Rover 1 version kept as panel_lidar.py.rover1-20260928.
 """
-
+import json
+import os
+import subprocess
 import threading
 import time
 
-ROVER_HOST = "fpms1.local"
-BRIDGE = "http://%s:8781" % ROVER_HOST
-# ROS 2 Humble is the primary path; the HTTP bridge above is the fallback.
-# Only ONE of them may own the scanner's serial port at a time - the two
-# systemd units declare Conflicts= on each other for exactly that reason - so
-# the frontend tries rosbridge first and falls back if it goes quiet.
-ROSBRIDGE_WS = "ws://%s:9090" % ROVER_HOST
-SCAN_TOPIC = "/scan"
-SCAN_TYPE = "sensor_msgs/msg/LaserScan"
-# Live pose in ARENA MILLIMETRES from odom_node. The map is fixed; the rover
-# moves on it. Before this existed the panel drew everything from an assumed
-# pose at HOME, which was only true until the rover moved.
-POSE_TOPIC = "/rover/arena_pose"
-POSE_TYPE = "geometry_msgs/msg/PoseStamped"
+ROVER = "ubuntu@192.168.50.105"
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new"]
+ROS_ENV = ("source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=20 && "
+           "export FASTRTPS_DEFAULT_PROFILES_FILE=/etc/fpms/fastdds_udp_only.xml && ")
 
-# Rover 2. It runs its own stack on 192.168.137.18 and, when it is up and
-# publishing an arena pose of its own, this is where Rover 1 would read it.
-# Until then the field is None and the UI says Rover 2 is unknown rather than
-# drawing it somewhere plausible.
-ROVER2 = {
-    "host": "192.168.137.18",
-    "pose_topic": "/rover/arena_pose",
-    "pose_type": "geometry_msgs/msg/PoseStamped",
-    "rosbridge": "ws://192.168.137.18:9090",
-    # Rover 2 stands bottom-RIGHT, at the mission stack's HOME. Used only as a
-    # fallback: a LIVE pose from its own rosbridge always wins, because a
-    # station is where it was put, not where it is once it moves.
-    "station": {"x": 842.5, "y": 157.5, "heading_deg": 90.0},
-    "note": "Rover 2 has not been reachable this session, so its station is "
-            "used. A live pose from its own rosbridge overrides it.",
-}
-
-# The scanner's own geometry and limits, so the plot is drawn to scale rather
-# than normalised to whatever the largest return happened to be.
-LIDAR = {
-    "model": "LDROBOT D500 (LD19 protocol)",
-    "port": "CP2102 USB-UART bridge",
-    "baud": 230400,
-    "range_min_mm": 20,
-    "range_max_mm": 12000,
-    "nominal_hz": 10,
-    "points_per_rev": 360,
-}
-
-# ---------------------------------------------------------------------------
-# ARENA AND MARKERS
-#
-# TAKEN VERBATIM from panel_field.py, which took them verbatim from the mission
-# stack (FPMSM2PERFECT/fpms_rover2/geometry.py). That file carries the warning
-# and it applies here: "DO NOT re-measure these into something else. Every
-# failure of the 2026-09-02 session traced to a zone constant that had drifted."
-#
-# So M1 and M2 below are NOT retyped from a tape measure - they are the same
-# numbers the working mission stack drives to.
-# ---------------------------------------------------------------------------
-ARENA = {
-    "w": 1000.0,                 # ARENA_W_MM
-    "h": 1200.0,                 # ARENA_H_MM
-    "home": {"x": 842.5, "y": 157.5, "heading_deg": 90.0},
-    "zone_radius": 131.0,        # the vases are 263 mm across
-    "edge_keep": 150.0,          # the rover CENTRE may not go nearer an edge
-    # Where an object may BE is deliberately wider than where the rover may
-    # DRIVE - the zones sit outside the driveable arena on purpose. This is the
-    # faint outer box, and it is what makes the view wider than the arena.
-    "obj_bounds": {"x_min": -100.0, "x_max": 1100.0,
-                   "y_min": -100.0, "y_max": 1700.0},
-}
-
-MARKERS = [
-    # Operator geometry, 2026-09-10: "M3 is 300 mm to the left of M1" AND
-    # "M1 should be centred between M2 and M3". Solving both together with M2
-    # fixed gives an even 300 mm pitch:
-    #     M1 = (M2 + M3)/2  and  M3 = M1 - 300   =>   M1 = M2 - 300
-    # 300 mm clears the 262 mm two-zone minimum (zone_radius 131) by 38 mm.
+# Fixed geometry - the proven stack's constants (fpms_rover2/geometry.py).
+FIXED = {
+    # 2026-10-25 (operator: "the map on R2 doesn't fit M1 or M3"): the arena and
+    # zones now come from the CARPET GRID (~/.fpms_zones.json, 1300 x 1950 mm,
+    # +x right, +y forward), shifted into Rover 2's map frame. Carpet HOME
+    # (1098, 346) = R2 HOME (842.5, 157.5), so R2 = carpet + (-255.5, -188.5).
+    "arena": {"x0": -255.5, "y0": -188.5, "x1": 1044.5, "y1": 1761.5},
+    "home": {"x": 842.5, "y": 157.5, "h": 90.0},
+    # ZONES MIRROR geometry.py, THE MISSION STACK'S SOURCE OF TRUTH.
+    # They are mission TARGETS - where the rover is told to go - not a survey
+    # of where markers happen to sit today. The panel must match the stack or
+    # the map lies about what the robot does, which is exactly the bug M1 had:
+    # the 412.5 -> 542.5 correction reached geometry.py and
+    # INTERNATIONALS_ROVER2.py but not here, so this map drew M1 130 mm from
+    # where the rover actually drove.
     #
-    # The mission stack was moved to match on 2026-09-10 - geometry.py in BOTH
-    # rover-backup trees, and panel_field.py - so Rover 2 drives to the same M1
-    # this panel draws. The divergence that existed for one commit is closed.
+    # Even 300 mm pitch: M3 242.5, M1 542.5, M2 842.5.
     #
-    # STILL DIVERGENT, and it predates this change: INTERNATIONALS_ROVER2.py
-    # works in a DIFFERENT frame entirely - its TARGET_COORDS put m1 at
-    # (90, 1110) and m2 at (880, 1075), 820 mm apart against this frame's 300.
-    # It derives them from zone fractions rather than storing coordinates, so
-    # it cannot simply be set to 542.5; the derivation would have to change.
-    {"id": "M3", "x": 242.5, "y": 1357.5, "kind": "zone", "measured": True},
-    {"id": "M1", "x": 542.5, "y": 1357.5, "kind": "zone", "measured": True},
-    {"id": "M2", "x": 842.5, "y": 1357.5, "kind": "zone", "measured": True},
-]
+    # MEASURED BY ROVER 1'S SCANNER 2026-10-09, and NOT applied here because
+    # changing a target changes where the robot drives - that is a team call:
+    #   M1  marker measured at x 564   (design 542.5,  +21 mm - fine)
+    #   M2  marker measured at x 932   (design 842.5,  +90 mm - REAL GAP)
+    #   marker row measured at y ~1158, but the design y is 1357.5, which is
+    #   157.5 mm OUTSIDE this 1200 mm arena. The y is derived in geometry.py
+    #   as HOME_y + 1000 + LIDAR_TO_FRONT = 157.5 + 1000 + 200, and
+    #   LIDAR_TO_FRONT is itself contested (160 in INTERNATIONALS_ROVER2.py,
+    #   200 in geometry.py). [[TEAM: which of those four numbers is wrong]]
+    #   M3  never detected - the left obstacle occludes it from Rover 1's home.
+    # ZONE Y CORRECTED 1357.5 -> 1157.5 on 2026-10-09, from measurement.
+    #
+    # geometry.py derives it as HOME_y + 1000 + LIDAR_TO_FRONT
+    #                        = 157.5  + 1000 + 200           = 1357.5
+    # which is 157.5 mm OUTSIDE this 1200 mm arena - the zone circles were
+    # drawn entirely off the top of the field.
+    #
+    # The LIDAR_TO_FRONT term does not belong: the 1000 mm is measured FROM
+    # HOME, not from the body tip. Drop it and you get 157.5 + 1000 = 1157.5.
+    # Rover 1's scanner measured the real marker row at y 1157.6 (M1 1168.3,
+    # M2 1146.9), which agrees to 0.1 mm. LIDAR_TO_FRONT = 200 is itself
+    # correct and confirmed by the operator - it is simply the wrong term here.
+    #
+    # STILL WRONG AT THE SOURCE: geometry.py and INTERNATIONALS_ROVER2.py both
+    # still add it, so the MISSION STACK aims 200 mm PAST every marker.
+    # Fixing that changes where Rover 2 drives, so it is left for the team.
+    # [[TEAM: apply the same correction in geometry.py]]
+    # carpet M3 (118, 1993), M1 (664, 1956), M2 (1123, 1564)
+    # 2026-11-20 WRO test booth: MEASURED by Rover 2 in the room learned at HOME 20:42 (the mission stack's
+    # geometry.py has the same M1/M2). M3 from Rover 1's survey (194,1827 in R1's frame), carried over.
+    "zones": {"M3": {"x": -109.0, "y": 1806.0},
+              "M1": {"x": 432.0, "y": 1815.0},
+              "M2": {"x": 911.0, "y": 1292.0}},
+    # What the scanner actually saw, so the map can show both.
+    "measured": {"M1": None, "M2": None, "M3": None,
+                 "at": "zones above are the WRO test booth survey (2026-11-20)"},
+    "zone_r": 131.0,
+    # From the refill routine (turn L 90, forward 270, tube in the water): the
+    # bowl sits roughly here. APPROXIMATE - the LiDAR cannot see it.
+    "water": {"x": 405.0, "y": 142.5, "approx": True},   # carpet (660.5, 331): midway between the homes
+    "body": {"front": 200.0, "back": 120.0, "half": 130.0},
+}
 
-# Rover 1's footprint is NOT yet measured. Rover 2's is (see panel_rover.py
-# BODY_MM), but that is a different chassis and reusing its numbers here would
-# draw a body outline that is confidently wrong. Left null on purpose; the
-# frontend draws no footprint until this is filled in.
-BODY_MM = None
+_lock = threading.Lock()
+_ready = {"t": 0.0, "running": False, "result": None}
 
 
-
-# ---------------------------------------------------------------------------
-# Resolve the rover to an IP, once, and hand the frontend an IP-based URL.
-#
-# WHY NOT JUST GIVE THE BROWSER "fpms1.local":
-# Chrome uses its own async DNS resolver, which on Linux does NOT go through
-# nsswitch - so an mDNS name that resolves perfectly from the shell can fail
-# inside the page, and every ROS-fed value (scan, battery, attitude, thermal)
-# goes dark at once with no error the operator can see. Resolving here, in
-# Python, uses the system resolver where mDNS does work.
-# It also removes an mDNS lookup from every poll; that was costing ~550 ms.
-# ---------------------------------------------------------------------------
-_RESOLVED = {"ip": None, "at": 0.0}
-_RESOLVE_TTL = 300.0
-_RESOLVING = {"busy": False}
-
-
-def _resolve_bg():
-    """Refresh the cached IP off the panel thread."""
+def _ssh(cmd, secs=60):
+    argv = ["timeout", str(secs), "ssh"] + SSH_OPTS + [ROVER, cmd]
     try:
-        import socket
-        ip = socket.getaddrinfo(ROVER_HOST, None, socket.AF_INET)[0][4][0]
-        _RESOLVED["ip"], _RESOLVED["at"] = ip, time.time()
-    except Exception:                                    # noqa: BLE001
-        pass
-    finally:
-        _RESOLVING["busy"] = False
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=secs + 5)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except Exception as e:
+        return -1, "", str(e)
 
 
-def rover_ip(default=ROVER_HOST):
-    """Current IP for the rover. NEVER BLOCKS.
+def _run_ready():
+    rc, out, err = _ssh(ROS_ENV + "cd ~/fpms_rover2 && python3 scripts/ready.py", 90)
+    res = None
+    for line in reversed(out.splitlines()):
+        try:
+            res = json.loads(line); break
+        except Exception:
+            continue
+    if res is None:
+        res = {"ready": False, "did": [], "warn": ["ready.py gave no answer: %s" % (err or out)[-200:]]}
+    with _lock:
+        _ready.update({"t": time.time(), "running": False, "result": res})
 
-    state() cost drives how often the registry runs a panel, so a blocking
-    getaddrinfo here is self-defeating: the mDNS lookup measured ~47 ms, which
-    pushed the refresh interval out to 76 SECONDS. So a stale cache is
-    refreshed on a background thread and the old value is returned meanwhile.
-    """
+
+HANDSHAKE = os.path.expanduser("~/.local/state/fpms/handshake.json")
+
+
+def _handshake():
+    """The laptop side of the native-DDS handshake with the rover
+    (fpms-rover-handshake.service, started when FPMS_Net comes up)."""
+    try:
+        d = json.load(open(HANDSHAKE))
+        # 15 s, not 5: the handshake container can stall a few seconds under load and the
+        # tag flashed "off" with the link fine (operator 2026-10-27: "random errors")
+        d["stale"] = time.time() - float(d.get("updated") or 0) > 15.0
+        d["state_age_s"] = round(time.time() - float(d.get("since") or time.time()), 1)
+        return d
+    except Exception:
+        return {"state": "OFF", "stale": True}
+
+
+WATERD = "http://192.168.50.105:8087/status"
+LEVEL_URL = "http://192.168.50.105:8088"
+_water = {"t": 0.0, "d": None}
+
+
+def _water_status():
+    """Rover 2's waterd (/status): tank level, raw, calibration, pump state.
+    Cached 2 s; one short HTTP GET, so a missing rover costs at most 1.5 s."""
     now = time.time()
-    if _RESOLVED["ip"] and (now - _RESOLVED["at"]) < _RESOLVE_TTL:
-        return _RESOLVED["ip"]
-    if not _RESOLVING["busy"]:
-        _RESOLVING["busy"] = True
-        threading.Thread(target=_resolve_bg, daemon=True).start()
-    return _RESOLVED["ip"] or default
+    if now - _water["t"] < 2.0:
+        return _water["d"]
+    import urllib.request
+    try:
+        with urllib.request.urlopen(WATERD, timeout=1.5) as r:
+            d = json.load(r)
+        keep = ("connected", "state", "raw", "lvl", "pct", "low", "targ", "dry", "full",
+                "spray", "refill", "fault", "sens", "auto")
+        _water["d"] = {k: d.get(k) for k in keep}
+        _water["d"]["age"] = round(now - float(d.get("last_rx") or now), 1)
+    except Exception as e:
+        _water["d"] = {"error": "waterd unreachable: %s" % e}
+    # the auto-calibrating LEVEL (fpms_water_level ROS node on the rover, :8088):
+    # ml in the 100 ml tank, its +- uncertainty, whether the strip has settled,
+    # the pump volumes it learned - this is the number to show and act on.
+    try:
+        with urllib.request.urlopen(LEVEL_URL + "/status", timeout=1.5) as r:
+            _water["d"]["level"] = json.load(r)
+    except Exception as e:
+        _water["d"]["level"] = {"error": "level node unreachable: %s" % e}
+    _water["t"] = now
+    return _water["d"]
+
 
 def state() -> dict:
-    ip = rover_ip()
+    with _lock:
+        rd = dict(_ready)
     return {
-        "host": ROVER_HOST,
-        "ip": ip,
-        # IP, not the .local name - see rover_ip() for why.
-        "rosbridge": "ws://%s:9090" % ip,
-        "scan_topic": SCAN_TOPIC,
-        "scan_type": SCAN_TYPE,
-        "pose_topic": POSE_TOPIC,
-        "pose_type": POSE_TYPE,
-        "rover2": ROVER2,
-        # Rover 2's mission controls, surfaced here at the operator's request.
-        # They act on ROVER 2 over ssh, not on Rover 1 - the panel labels them
-        # so nobody presses "start" expecting Rover 1 to move.
-        "mission_panel": "mission",
-        "mission_actions": ["start", "stop", "restart", "shutdown"],
-        "mission_target": "192.168.137.18 (Rover 2)",
-        "scan_url": "http://%s:8781/scan" % ip,
-        "health_url": "http://%s:8781/health" % ip,
-        "lidar": LIDAR,
-        "arena": ARENA,
-        "markers": MARKERS,
-        "body_mm": BODY_MM,
-        "body_note": "Rover 1's chassis has not been measured yet, so no "
-                     "footprint is drawn. Rover 2's numbers are a different "
-                     "chassis and would be wrong here.",
+        "water": _water_status(),
+        "handshake": _handshake(),
+        "rosbridge": "ws://192.168.50.105:9090",
+        "fixed": FIXED,
+        "ready": rd,
+        "auto": {"available": False,
+                 "why": "Auto mode listens to the zone ESP32s over ESP-NOW. The "
+                        "receiver ESP32 is not connected - its old USB port now "
+                        "holds the water ESP32. Plug the receiver in (or add "
+                        "ESP-NOW to the water board) and this switch goes live."},
     }
+
+
+def act_ready(params):
+    with _lock:
+        if _ready["running"]:
+            return {"ok": False, "error": "already checking - one moment"}
+        _ready["running"] = True
+    threading.Thread(target=_run_ready, daemon=True).start()
+    return {"ok": True, "detail": "checking estop, water fault, services, pose node"}
+
+
+def act_auto(params):
+    return {"ok": False, "error": state()["auto"]["why"]}
+
+
+def act_water_set(params):
+    """Operator: 'the tank holds N ml now' -> anchor for the level node."""
+    import urllib.request
+    try:
+        ml = float((params or {}).get("ml"))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "give the level in ml (0-100)"}
+    if not 0.0 <= ml <= 100.0:
+        return {"ok": False, "error": "the tank holds 0-100 ml"}
+    try:
+        req = urllib.request.Request(LEVEL_URL + "/set?ml=%.1f" % ml, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=4) as r:
+            d = json.load(r)
+    except Exception as e:
+        return {"ok": False, "error": "level node unreachable: %s" % e}
+    _water["t"] = 0.0                       # refresh the card at once
+    return {"ok": bool(d.get("ok")), "detail": d.get("result"), "error": d.get("err")}
+
+
+def actions() -> dict:
+    return {"ready": act_ready, "auto": act_auto, "water_set": act_water_set}

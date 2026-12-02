@@ -136,7 +136,7 @@ def dashboard_pose(senses, chassis, reads=5):
             continue
         last_t = senses.pose_t
         fix = st.get("fix") or {}
-        if not fix.get("ok") or (st.get("fix_age_s") or 99) > 1.5:
+        if not fix.get("ok") or (st.get("fix_age_s") if st.get("fix_age_s") is not None else 99) > 1.5:
             continue
         got.append((st["x_mm"], st["y_mm"], st["h_deg"]))
     if len(got) < 3:
@@ -396,16 +396,18 @@ def come_home(legs, pose_xyh, senses_box):
 
 
 def align(senses, chassis):
-    """Tell fpms_pose the rover is at HOME; re-send until it reports it."""
-    aligned = False
-    for _ in range(6):
-        senses.reset_pub.publish(String(data="home"))
-        chassis.pump(0.8)
-        st = senses.pose
-        if st and G.dist_mm((st["x_mm"], st["y_mm"]), G.HOME_XY) < 15.0:
-            aligned = True; break
-    log("DASHBOARD: pose reset to HOME - the map is aligned" if aligned else
-        "DASHBOARD: pose reset NOT confirmed - dashboard fixes will be sanity-checked only")
+    """REPORT where the live pose puts the rover - NO reset (2026-10-26). The
+    any-room fpms_pose RELEARNS THE ROOM on a reset, from wherever the rover
+    stands; resetting at the start of every attempt (attempt 2 starts wherever the
+    first came back to) re-anchored the frame on that error. Only the operator's
+    Reset Pose, with the rover ON HOME, relearns the room."""
+    chassis.pump(0.8)
+    st = senses.pose
+    if st:
+        log("POSE: live (%.0f, %.0f) h %+.1f - %.0f mm from HOME (kept, not reset)"
+            % (st["x_mm"], st["y_mm"], st["h_deg"], G.dist_mm((st["x_mm"], st["y_mm"]), G.HOME_XY)))
+    else:
+        log("POSE: no live pose message")
 
 
 def report(sprayed, ok, p, legs):
@@ -443,6 +445,12 @@ def main():
         log("SENSES: battery %s (%s) | dashboard pose %s" % (
             "%.2f V" % senses.batt if senses.batt else "unknown", senses.power_class(),
             "live" if senses.pose else "NOT SEEN"))
+        import lidar_health
+        blocked, lwhy = lidar_health.check(chassis)
+        log("LIDAR: %s" % lwhy)
+        if blocked:
+            log("M2 STOPPED: NOT moving - I cannot see ahead.")
+            return 1
         if a.home_fix:
             act = R.Actuators(node, log=log)
             dp, why = dashboard_pose(senses, chassis)

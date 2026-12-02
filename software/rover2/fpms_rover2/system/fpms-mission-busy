@@ -1,0 +1,12 @@
+#!/bin/bash
+# 2026-12-01: is Rover 2 running a mission? Prints BUSY or FREE.
+# Process names alone can't tell any more: the warm M2 (fpms-m2-warm.service) keeps
+# "m2_run.py --warm" + "run_mission.py --wait-go" loaded while it waits for Run M2.
+# BUSY = a warm M2 took a go (~/.m2warm/busy holds its pids, one still alive)
+#     OR any mission script runs that is NOT an idle warm pre-load.
+B=/home/ubuntu/.m2warm/busy
+if [ -f "$B" ]; then
+  for p in $(cat "$B" 2>/dev/null); do kill -0 "$p" 2>/dev/null && { echo BUSY; exit 0; }; done
+fi
+if pgrep -af "[r]un_mission\.py|[m]1_run\.py|[m]1_simple\.py|[m]2_run\.py|[m]2_smart\.py|[w]ater_refill\.py|[s]quare_up\.py|[w]hats_close\.py|[r]eady\.py" \
+     | grep -vE -- "--warm( |$)|--wait-go" | grep -q .; then echo BUSY; else echo FREE; fi

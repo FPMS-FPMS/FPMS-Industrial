@@ -106,6 +106,14 @@ def corridor_clear_mm(ranges, angle_min_rad, angle_increment_rad, range_max,
     return best
 
 
+# 2026-10-29: after a refill the spray arm is DOWN and reads INSIDE the body outline
+# ("only -61mm of body clearance") - every face-forward turn aborted 3x and the rover was
+# left 61 deg crooked (16:11). Nothing outside can be deeper than this inside the body:
+# something touching the body reads ~0 mm (scanner noise ~10 mm). Deeper = the rover's own
+# arm / tube / cable, never an obstacle.
+SELF_INSIDE_MM = 25.0
+
+
 def nearest_return(ranges, angle_min_rad, angle_increment_rad, range_max):
     """(bearing_deg, range_mm, gap_mm) of the closest thing to the BODY.
 
@@ -120,6 +128,8 @@ def nearest_return(ranges, angle_min_rad, angle_increment_rad, range_max):
         deg = math.degrees(angle_min_rad + i * angle_increment_rad)
         mm = r * 1000.0
         gap = G.body_clearance_mm(deg, mm)
+        if gap < -SELF_INSIDE_MM:
+            continue                       # INSIDE the body outline = the rover itself (see SELF_INSIDE_MM)
         if best is None or gap < best[2]:
             best = (deg, mm, gap)
     return best

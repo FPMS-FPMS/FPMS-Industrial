@@ -544,6 +544,36 @@ class Actuators:
                  % ("ARMED" if on else "DISARMED", subs))
         return True
 
+    def _tank_raw(self, n=3):
+        """Median raw tank level from waterd (the rover is standing still), or None."""
+        import urllib.request
+        v = []
+        for _ in range(n):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8087/status", timeout=1) as r:
+                    x = json.loads(r.read().decode()).get("raw")
+                if isinstance(x, (int, float)) and 0 < x < 4095:
+                    v.append(float(x))
+            except Exception:
+                pass
+            time.sleep(0.15)
+        return sorted(v)[len(v) // 2] if v else None
+
+    def spray_check(self):
+        """After the spray hold: did water actually LEAVE the tank? 2026-10-29 18:14: the board
+        pin was ON, nobody saw a spray - only the tank level can say. Log only, never a refusal."""
+        a, b = getattr(self, "_spray_raw0", None), self._tank_raw()
+        if a is None or b is None:
+            self.log("    TANK CHECK: no level reading (%s -> %s)" % (a, b)); return None
+        drop = a - b
+        if drop >= 15:
+            self.log("    TANK CHECK: level %d -> %d (-%d raw): water left the tank - it SPRAYED" % (a, b, drop))
+            return True
+        # 2026-10-30: this said NO WATER CAME OUT on a spray the operator saw hit M1 (strip +366). The
+        # strip cannot tell; information only.
+        self.log("    TANK CHECK: strip %d -> %d (%+d raw): no drop seen - the strip is unreliable, this proves nothing" % (a, b, -drop))
+        return False
+
     def spray(self, ms):
         """Through waterd, which owns the pump.
 
@@ -553,13 +583,43 @@ class Actuators:
         worse than an error, because it looks like a pass.
         """
         import urllib.request
-        try:
+
+        def send():
             req = urllib.request.Request(
                 "http://127.0.0.1:8087/spray?ms=%d" % int(ms), method="POST")
             with urllib.request.urlopen(req, timeout=20) as r:
-                out = json.loads(r.read().decode())
-            self.log("    waterd: %s" % out)
-            return bool(out.get("ok", True))
+                return json.loads(r.read().decode())
+
+        def pin_on(wait_s=1.5):
+            # 2026-10-29 M1 17:59: "sprayed: True" = waterd ACCEPTED the command; the operator
+            # saw no spray. Only the BOARD's own spray pin (its ST line) proves the pump ran.
+            t = time.time()
+            while time.time() - t < wait_s:
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:8087/status", timeout=1) as r:
+                        st = json.loads(r.read().decode())
+                    if st.get("spray") in (1, True, "1") or st.get("state") == "SPRAY":
+                        return True
+                except Exception:
+                    pass
+                time.sleep(0.1)
+            return False
+
+        self._spray_raw0 = self._tank_raw()
+        try:
+            for attempt in (1, 2):
+                out = send()
+                self.log("    waterd: %s" % out)
+                if not out.get("ok", True):
+                    return False
+                if pin_on():
+                    self.log("    BOARD SPRAY PIN: ON (the spray pump is running)%s"
+                             % (" - on the 2nd try" if attempt == 2 else ""))
+                    return True
+                self.log("    BOARD SPRAY PIN: NEVER ON after attempt %d%s"
+                         % (attempt, " - sending it again" if attempt == 1 else ""))
+            self.log("    SPRAY PUMP NEVER SWITCHED ON - the water board did not run it")
+            return False
         except Exception as e:
             self.log("    spray failed: %s" % e)
             return False

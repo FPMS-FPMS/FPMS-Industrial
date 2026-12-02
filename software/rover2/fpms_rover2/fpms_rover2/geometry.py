@@ -82,8 +82,13 @@ def body_clearance_mm(bearing_deg, range_mm):
 # THE ARENA
 # ---------------------------------------------------------------------------
 # Millimetres. Heading 90 deg is +Y, counter-clockwise positive.
-ARENA_W_MM = 1000.0
-ARENA_H_MM = 1200.0
+# 2026-11-27: arena was a 1000x1200 box from origin (0,0) that left the M2/M1 zones
+# off the floor; matched to the real 1300x1950 booth carpet (same fix the m2-flawless
+# stack already had). inside_arena/clamp_to_arena now offset by X0/Y0.
+ARENA_X0_MM = -255.5
+ARENA_Y0_MM = -188.5
+ARENA_W_MM = 1300.0
+ARENA_H_MM = 1950.0
 
 # WHERE THE ROVER MAY DRIVE (above) and WHERE AN OBJECT MAY PLAUSIBLY BE are
 # deliberately different bounds. The zones sit at y = 1357.5, OUTSIDE the
@@ -91,7 +96,7 @@ ARENA_H_MM = 1200.0
 # the rover into them, and rejecting a detection outside ARENA_H throws away
 # the real target. Two bounds, two jobs.
 OBJ_X_MIN_MM, OBJ_X_MAX_MM = -100.0, 1100.0
-OBJ_Y_MIN_MM, OBJ_Y_MAX_MM = -100.0, 1700.0
+OBJ_Y_MIN_MM, OBJ_Y_MAX_MM = -100.0, 1880.0   # 2026-11-20 booth: M1 at y 1726, back wall y >= 1940 (was 1700)
 
 HOME_XY = (842.5, 157.5)
 HOME_HEADING_DEG = 90.0        # straight up the arena. A rover that finishes
@@ -108,8 +113,11 @@ HOME_HEADING_DEG = 90.0        # straight up the arena. A rover that finishes
 #   "M2 is exactly 1000mm in front of the TIP of the rover."
 #   tip = LIDAR_TO_FRONT_MM ahead of the scanner, so 1200mm of LiDAR range.
 ZONES = {
-    "M2": (842.5, HOME_XY[1] + 1000.0 + LIDAR_TO_FRONT_MM),   # (842.5, 1357.5)
-    "M1": (412.5, HOME_XY[1] + 1000.0 + LIDAR_TO_FRONT_MM),   # (412.5, 1357.5)
+    # 2026-11-20 WRO TEST BOOTH (operator: "update all zones to the new coordinates"): MEASURED from HOME by the LiDAR
+    # (20 scans, pose (842.9,149.3) hdg 90.7; ~/Booth-20261120/MEASUREMENTS.md on the laptop). M2 = tree trunk centre
+    # (near face 1150 mm dead ahead + 22), M1 = white pot centre (near face 1610 mm at +18.5 deg + 60).
+    "M2": (911.0, 1292.0),     # 20:42 frame (same as ~/m2-flawless); was (798,1310)
+    "M1": (432.0, 1815.0),     # 20:4x booth, measured in the 20:42 frame (LiDAR+camera, 1660 mm at +14 deg); was (294,1726)
 }
 
 # The zone markers are vases, 263mm across - the number that forced the
@@ -136,7 +144,7 @@ def inside_arena(xy, margin_mm=None):
     """Is this rover CENTRE position legal?"""
     m = EDGE_KEEP_MM if margin_mm is None else margin_mm
     x, y = xy
-    return (m <= x <= ARENA_W_MM - m) and (m <= y <= ARENA_H_MM - m)
+    return (ARENA_X0_MM + m <= x <= ARENA_X0_MM + ARENA_W_MM - m) and (ARENA_Y0_MM + m <= y <= ARENA_Y0_MM + ARENA_H_MM - m)
 
 
 def plausible_object(xy):

@@ -27,6 +27,10 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 LOST_S = 5.0
+REJOIN_S = 60.0     # WAITING or LOST this long: exit so systemd starts a fresh process.
+                    # 2026-10-26: after the 13:00 power-off the two sides never found each
+                    # other again (3 h) - a fresh DDS participant on the rover fixed it
+                    # at once. Restart=always brings it back in 3 s.
 RATE_HZ = 2.0
 
 
@@ -93,6 +97,9 @@ class Handshake(Node):
         if self.state == "CONNECTED" and (self.last_rx is None or time.monotonic() - self.last_rx > LOST_S):
             self._set("LOST", "LOST the %s - nothing for %.0f s; still trying" % (self.other, LOST_S))
         self._write()
+        if self.state != "CONNECTED" and time.time() - self.since > REJOIN_S:
+            self._say("%s for %.0f s - restarting to rejoin discovery" % (self.state, REJOIN_S))
+            os._exit(3)
 
     def _set(self, st, msg):
         self.state, self.since = st, time.time()

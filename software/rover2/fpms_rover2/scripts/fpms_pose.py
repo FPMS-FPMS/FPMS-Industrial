@@ -1,133 +1,92 @@
 #!/usr/bin/env python3
-"""Rover 2 arena pose: wheel odometry, corrected against FIXED landmarks.
+"""Rover 2 arena pose - ANY ROOM (2026-10-26).
 
-    python3 scripts/fpms_pose.py        run as a node (background)
+    python3 scripts/fpms_pose.py        (fpms-pose.service runs this)
 
-The "Google Maps" contract: the world is fixed and the rover moves on it.
+Operator, 2026-10-26: "THE ROVER CANNOT LOCALISE ITS POSITION FROM THE ROOM!
+MAKE IT SO IT CAN WORK AND NAVIGATE IN ANY TYPE OF ROOM! ... If it always
+starts at home, it can do it using IMU, lidar, and encoders."
 
-  * The WORLD is the arena frame (mm, heading 90 = +Y, CCW positive), HOME at
-    (842.5, 157.5) facing 90. Landmarks - M1, the obstacle, M2, the room's
-    furniture legs - are recorded once, at HOME, as FIXED world points and
-    saved to ~/.fpms_world_landmarks.json. They never move on the map.
-  * Between fixes the pose follows /odom (wheel + IMU, 20 Hz) through a 2-D
-    offset odom->arena. Odometry is smooth but drifts (266 mm after one
-    evening's driving on 2026-09-27).
-  * ~2x a second the live landmark clusters are placed on the map with the
-    CURRENT pose estimate, paired with the nearest fixed landmark (the prior
-    is what square_up.py lacked - without it a 2-landmark set matched swapped
-    and answered -103 deg for a rover 62 deg the other way), and a 2-D
-    Procrustes fit gives the absolute pose. It is applied only with
-    >= MIN_MATCH agreeing landmarks, rms <= MAX_RMS, and a jump no bigger
-    than MAX_JUMP - otherwise odometry carries on alone and the status says
-    so.
+WHAT IT REPLACES. The old node matched >= 3 furniture-sized LiDAR clusters
+against the ones recorded at HOME and took heading AND position from them. On
+2026-10-26 (M1 + M2, recorded and replayed) it was 350 mm off when M2 stopped on
+the way home - M2 reversed into the obstacle and the Cortex map drew the room
+in the wrong place. A room without three such objects gave no fix at all.
 
-Publishes
-  /rover/arena_pose     geometry_msgs/PoseStamped, frame "arena", metres
-  /fpms/pose/arena      the same message. The rover's rosbridge only lets a
-                        browser see /fpms/* and a few sensor topics - a
-                        deliberate whitelist so no tab can reach /cmd_vel -
-                        so the map reads THIS one. Do not widen the glob.
-  /fpms/pose/status     std_msgs/String JSON: x_mm y_mm h_deg source fix...
-  /fpms/pose/landmarks  std_msgs/String JSON: the fixed world landmarks
-Listens
-  /fpms/pose/reset      std_msgs/String: "home" -> the rover IS at HOME:
-                        set the pose there and re-record the landmarks
+HOW (fpms_pose_core.PoseCore - the same code the offline replay runs):
+  * Boot and every RESET (/fpms/pose/reset "home"): the rover IS on HOME. It
+    learns the room's shape from 2 s of still scans; pose_ok is False until then.
+  * Heading = /odom yaw (gyro-integrated, fpms_odom_tf). On the 2026-10-26
+    recording the scan agreed with it to a median 0.0 deg, worst 2.5 deg.
+  * Travel = /odom distance along that heading; NOT while turning fast in place
+    (dropping it was best on the recording).
+  * The scan corrects POSITION every 0.5 s in a narrow search; keyframes grow
+    the map with STATIC points only; a fix that would pull the pose further
+    from wheels+gyro than drift can explain is refused.
+  Replay of the 2026-10-26 runs: agrees with the position measured from the
+  scan itself to ~17 mm where the old node was 350 mm off; range cut to 1.0 m
+  (an empty hall) <= 96 mm; 6 people walking <= 18 mm; both at once ~ wheels.
 
-A new node. Reads /odom and /scan_lidar only; publishes no motion.
+Publishes (same names and fields as before, so M1, scurve, Cortex read it)
+  /rover/arena_pose, /fpms/pose/arena  PoseStamped, frame "arena", METRES, 20 Hz
+  /fpms/pose/status    String JSON: x_mm y_mm h_deg fix{ok,why} fix_age_s
+                       world_landmarks (0) + the core's own status
+  /fpms/pose/landmarks String JSON: {"landmarks": [], "home": {...}} - no
+                       fixed landmarks any more (Cortex drew a fixed box from them)
+Listens  /odom, /scan_lidar, /fpms/pose/reset ("home")
+Publishes no motion.
 """
-import json, math, os, sys, time
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import LaserScan
-from geometry_msgs.msg import PoseStamped
-from std_msgs.msg import String
+import json
+import math
+import os
+import sys
+import time
 
-HOME = (842.5, 157.5, 90.0)
-WORLD_PATH = os.path.expanduser("~/.fpms_world_landmarks.json")
-LM_W = (60.0, 320.0)
-LM_MAX_RANGE = 2500.0
-LM_MIN_RET = 5
-GAP_MM = 90.0                 # cluster split, as the stack's Perception
-PAIR_GATE_MM = 200.0
-MIN_MATCH = 3
-MAX_RMS = 30.0
-MAX_JUMP_MM = 300.0
-MAX_JUMP_DEG = 15.0
-FIX_EVERY_S = 0.5
-BLEND = 0.35                  # apply this fraction of each fix: stationary it
-                              # jittered +-5 mm per fix when applied in full
-PUB_HZ = 10.0
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fpms_pose_core as C   # noqa: E402
+import lidar_health          # noqa: E402
+
+import rclpy                                          # noqa: E402
+from rclpy.node import Node                           # noqa: E402
+from rclpy.qos import qos_profile_sensor_data         # noqa: E402
+from rclpy.executors import ExternalShutdownException  # noqa: E402
+from nav_msgs.msg import Odometry                     # noqa: E402
+from sensor_msgs.msg import LaserScan                 # noqa: E402
+from geometry_msgs.msg import PoseStamped             # noqa: E402
+from std_msgs.msg import String                       # noqa: E402
+
+PUB_HZ = 20.0
+HOME_REF_PATH = os.path.expanduser("~/.fpms_home_ref.npy")   # the view FROM the HOME mark
 
 
-def rot(p, deg):
-    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-    return (c * p[0] - s * p[1], s * p[0] + c * p[1])
-
-
-def norm(d):
-    return (d + 180.0) % 360.0 - 180.0
-
-
-def procrustes(src, dst):
-    """th (deg), t, rms with dst ~= R(th) src + t."""
-    n = len(src)
-    sx = sum(p[0] for p in src) / n; sy = sum(p[1] for p in src) / n
-    dx = sum(p[0] for p in dst) / n; dy = sum(p[1] for p in dst) / n
-    a = b = 0.0
-    for (p, q) in zip(src, dst):
-        px, py, qx, qy = p[0] - sx, p[1] - sy, q[0] - dx, q[1] - dy
-        a += px * qx + py * qy
-        b += px * qy - py * qx
-    th = math.degrees(math.atan2(b, a))
-    rc = rot((sx, sy), th)
-    t = (dx - rc[0], dy - rc[1])
-    e = 0.0
-    for (p, q) in zip(src, dst):
-        r = rot(p, th)
-        e += (r[0] + t[0] - q[0]) ** 2 + (r[1] + t[1] - q[1]) ** 2
-    return th, t, math.sqrt(e / n)
-
-
-def clusters(scan):
-    """[(x, y, width_mm, n)] landmark candidates in the ROVER frame (mm),
-    centre point (surface range + width/2)."""
-    pts = []
-    for i, d in enumerate(scan.ranges):
-        if not d or d < 0.17 or d >= scan.range_max or d * 1000 > LM_MAX_RANGE:
-            continue
-        a = scan.angle_min + i * scan.angle_increment
-        pts.append((a, d * 1000.0))
-    out, cur = [], []
-    def flush(g):
-        if len(g) < LM_MIN_RET:
-            return
-        r = sum(p[1] for p in g) / len(g)
-        span = abs(g[-1][0] - g[0][0])
-        w = 2.0 * r * math.sin(span / 2.0)
-        if not (LM_W[0] <= w <= LM_W[1]):
-            return
-        b = sum(p[0] for p in g) / len(g)
-        rc = r + w / 2.0
-        out.append((rc * math.cos(b), rc * math.sin(b), w, len(g)))
-    for p in pts:
-        if cur and abs(p[1] - cur[-1][1]) > GAP_MM:
-            flush(cur); cur = []
-        cur.append(p)
-    flush(cur)
-    return out
+def yaw_of(q):
+    return math.degrees(math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
 
 
 class Pose(Node):
     def __init__(self):
         super().__init__("fpms_pose")
-        self.odom = None                     # (x_mm, y_mm, yaw_deg)
-        self.off = None                      # (dth_deg, tx, ty) odom->arena
-        self.scans = []
-        self.world = self._load()
-        self.last_fix = None
-        self.fix_info = {"ok": False, "why": "no fix yet"}
+        ref = None
+        try:
+            import numpy as np
+            ref = np.load(HOME_REF_PATH)
+        except Exception:
+            pass
+        self.core = C.PoseCore(time.monotonic(), log=self.get_logger().warning, home_ref=ref)
+        # 2026-12-02 step 2: the saved live map; the BOOT learn places itself in it (C._boot_place)
+        self.core.room_ref = C.load_room_map()
+        self.core.room_refs = [self.core.room_ref, C.load_room_map(C.ROOM_MAP_PREV)]
+        self.core.boot_hint = C.load_last_pose() if self.core.room_ref is not None else None
+        self.hint_last = None
+        self.room_saved = {"n": -1, "t": 0.0, "visit": None, "map": None}
+        self.create_timer(5.0, self._save_room)
+        try:                                          # 2026-11-21: the HOME check uses M1, M3 and Rover 1 only
+            import home_landmarks as HL
+            self.core.home_lms = HL.load()
+        except Exception:                             # noqa: BLE001
+            self.core.home_lms = None
+        self.save_home = False
+        self.create_timer(0.5, self._save_home_when_learned)
         self.create_subscription(Odometry, "/odom", self._on_odom, 20)
         self.create_subscription(LaserScan, "/scan_lidar", self._on_scan, qos_profile_sensor_data)
         self.create_subscription(String, "/fpms/pose/reset", self._on_reset, 5)
@@ -136,154 +95,134 @@ class Pose(Node):
         self.p_stat = self.create_publisher(String, "/fpms/pose/status", 10)
         self.p_lm = self.create_publisher(String, "/fpms/pose/landmarks", 5)
         self.create_timer(1.0 / PUB_HZ, self._publish)
-        self.create_timer(FIX_EVERY_S, self._fix)
+        self.create_timer(0.5, self._status)
         self.create_timer(2.0, self._pub_world)
-        self.get_logger().info("fpms_pose up; %d fixed landmarks loaded" % len(self.world))
+        self.get_logger().info("fpms_pose ANY-POSITION: learning the room from here, then placing it in the saved room "
+                               "map (%s) - keep the rover still ~2 s" % ("%d points, saved %.0f min ago" % (
+                                   len(self.core.room_ref["pts"]), (time.time() - self.core.room_ref["saved_at"]) / 60.0)
+                                   if self.core.room_ref else "none yet"))
 
-    # ---------------------------------------------------------------- io
-    def _load(self):
-        try:
-            return json.load(open(WORLD_PATH))["landmarks"]
-        except Exception:
-            return []
-
+    # MONOTONIC time throughout: the rover boots with a stale clock and NTP steps
+    # it forward - wall time would turn that step into "still for minutes".
     def _on_odom(self, m):
-        q = m.pose.pose.orientation
-        yaw = math.degrees(math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
-        self.odom = (m.pose.pose.position.x * 1000.0, m.pose.pose.position.y * 1000.0, yaw)
-        if self.off is None:                 # first odom: assume HOME until told otherwise
-            self._set_pose(*HOME)
-            self.fix_info = {"ok": False, "why": "assumed HOME at start - press Reset Pose at HOME"}
+        p = m.pose.pose.position
+        self.core.on_odom(time.monotonic(), p.x * 1000.0, p.y * 1000.0, yaw_of(m.pose.pose.orientation))
 
     def _on_scan(self, m):
-        self.scans.append(m)
-        if len(self.scans) > 3:
-            self.scans.pop(0)
-
-    # ------------------------------------------------------------- pose
-    def _set_pose(self, x, y, h):
-        ox, oy, oyaw = self.odom
-        dth = norm(h - oyaw)
-        r = rot((ox, oy), dth)
-        self.off = (dth, x - r[0], y - r[1])
-
-    def pose(self):
-        if self.odom is None or self.off is None:
-            return None
-        ox, oy, oyaw = self.odom
-        dth, tx, ty = self.off
-        r = rot((ox, oy), dth)
-        return (r[0] + tx, r[1] + ty, norm(oyaw + dth))
-
-    def _landmarks_now(self):
-        """Median of the clusters over the last scans, rover frame."""
-        tracks = []
-        for s in self.scans:
-            for (x, y, w, n) in clusters(s):
-                for tr in tracks:
-                    mx = sum(p[0] for p in tr) / len(tr); my = sum(p[1] for p in tr) / len(tr)
-                    if math.hypot(x - mx, y - my) < 90.0:
-                        tr.append((x, y, w)); break
-                else:
-                    tracks.append([(x, y, w)])
-        need = max(2, len(self.scans) - 1)
-        out = []
-        for tr in tracks:
-            if len(tr) >= need:
-                k = len(tr) // 2
-                out.append((sorted(p[0] for p in tr)[k], sorted(p[1] for p in tr)[k], sorted(p[2] for p in tr)[k]))
-        return out
+        self.core.on_scan(time.monotonic(), C.scan_points(m.ranges, m.angle_min, m.angle_increment))
+        # something ON the rover in front of the scanner? (the Cortex R2 page shows it)
+        self.recent_scans = (getattr(self, "recent_scans", []) + [m])[-5:]
 
     def _on_reset(self, m):
-        if self.odom is None:
-            return
-        self._set_pose(*HOME)
-        live = self._landmarks_now()
-        world = []
-        for (x, y, w) in live:
-            wx, wy = rot((x, y), HOME[2])
-            world.append({"x": round(wx + HOME[0], 1), "y": round(wy + HOME[1], 1), "w": round(w)})
-        self.world = world
-        try:
-            tmp = WORLD_PATH + ".tmp"
-            json.dump({"recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "at": "HOME", "landmarks": world}, open(tmp, "w"), indent=1)
-            os.replace(tmp, WORLD_PATH)
-        except Exception as e:
-            self.get_logger().warn("could not save landmarks: %s" % e)
-        self.fix_info = {"ok": True, "why": "RESET at HOME, %d landmarks recorded" % len(world), "matched": len(world), "rms": 0.0}
-        self.last_fix = time.time()
-        self.get_logger().info("reset at HOME, %d landmarks recorded" % len(world))
-        self._pub_world()
+        cmd = (m.data or "").strip().lower()
+        if cmd == "home":
+            self.core.reset(time.monotonic())
+            self.get_logger().warning("pose reset to HOME - learning the room here (keep me still ~3 s)")
+        elif cmd == "sethome":
+            # a NEW HOME mark (a new room): forget the old view, learn here, save this view
+            self.core.set_home_ref(None)
+            self.core.home_lms = None                 # learned again from THIS view when the mark is saved
+            self.core.reset(time.monotonic(), why="Set HOME here")
+            self.save_home = True
+            self.get_logger().warning("SET HOME HERE by operator - learning the room and saving this spot as the HOME mark")
 
-    def _fix(self):
-        p = self.pose()
-        if p is None or len(self.world) < MIN_MATCH or len(self.scans) < 2:
+    def _save_home_when_learned(self):
+        # a new room (the view did not match the saved mark) saves its own mark by itself
+        hc = getattr(self.core, "home_check", None) or {}
+        if hc.get("new_room") and self.core.map is not None and self.core.seed_body is not None:
+            hc["new_room"] = False
+            self.save_home = True
+        if self.save_home and self.core.map is not None and self.core.seed_body is not None:
+            import numpy as np
+            np.save(HOME_REF_PATH, self.core.seed_body)
+            self.core.set_home_ref(self.core.seed_body)
+            try:                                      # 2026-11-21: M1, M3 and Rover 1 as seen from the mark
+                import home_landmarks as HL
+                self.core.home_lms = HL.save(self.core.seed_body, log=self.get_logger().warning)
+            except Exception as e:                    # noqa: BLE001
+                self.get_logger().error("HOME landmarks NOT saved: %s" % e)
+            self.save_home = False
+            self.get_logger().warning("HOME mark saved (%d points) - every reset now checks it is on this spot"
+                                      % len(self.core.seed_body))
+
+    def _save_room(self):
+        """2026-12-02: keep ~/.fpms_room_map.npz = the live map (arena mm) + where the rover has been, so the next boot
+        can place itself from ANY position. Only while the pose is fixed; at most every 30 s once the map grows."""
+        c, now = self.core, time.monotonic()
+        if c.map is None or not c.pose_ok(now) or (c.last_score is not None and c.last_score < 0.6):
             return
-        live = self._landmarks_now()
-        src, dst, used = [], [], set()
-        for (x, y, w) in live:
-            wx, wy = rot((x, y), p[2]); wx += p[0]; wy += p[1]      # where the prior puts it
-            best, bd = None, PAIR_GATE_MM
-            for j, L in enumerate(self.world):
-                if j in used or abs(L["w"] - w) > 90.0:
-                    continue
-                d = math.hypot(L["x"] - wx, L["y"] - wy)
-                if d < bd:
-                    best, bd = j, d
-            if best is not None:
-                used.add(best)
-                src.append((x, y)); dst.append((self.world[best]["x"], self.world[best]["y"]))
-        if len(src) < MIN_MATCH:
-            self.fix_info = {"ok": False, "why": "only %d landmark(s) matched" % len(src), "matched": len(src)}
-            return
-        th, t, rms = procrustes(src, dst)
-        # OUTLIER REJECTION: one noisy cluster (a chair leg that splits, a
-        # person walking through) can loosen a 10-landmark fit from ~18 mm to
-        # ~40 mm and throw away a good fix. Drop the worst-fitting pair and
-        # refit, while at least MIN_MATCH remain.
-        dropped = 0
-        while rms > MAX_RMS and len(src) > MIN_MATCH and dropped < 3:
-            res = []
-            for (a, b) in zip(src, dst):
-                r = rot(a, th)
-                res.append(math.hypot(r[0] + t[0] - b[0], r[1] + t[1] - b[1]))
-            k = res.index(max(res))
-            del src[k]; del dst[k]; dropped += 1
-            th, t, rms = procrustes(src, dst)
-        if rms > MAX_RMS:
-            self.fix_info = {"ok": False, "why": "fit too loose (%.0f mm)" % rms, "matched": len(src), "rms": round(rms, 1)}
-            return
-        jump = math.hypot(t[0] - p[0], t[1] - p[1]); djump = abs(norm(th - p[2]))
-        if jump > MAX_JUMP_MM or djump > MAX_JUMP_DEG:
-            self.fix_info = {"ok": False, "why": "rejected a %.0f mm / %.0f deg jump" % (jump, djump), "matched": len(src), "rms": round(rms, 1)}
-            return
-        bx = p[0] + BLEND * (t[0] - p[0]); by = p[1] + BLEND * (t[1] - p[1])
-        bh = p[2] + BLEND * norm(th - p[2])
-        self._set_pose(bx, by, bh)
-        self.last_fix = time.time()
-        self.fix_info = {"ok": True, "why": "landmark fix", "matched": len(src), "rms": round(rms, 1),
-                         "dropped": dropped,
-                         "moved_mm": round(jump), "turned_deg": round(djump, 1)}
+        rs = self.room_saved
+        if rs["map"] is not c.map:                       # a new learn (boot / reset): start the visited box afresh
+            pr = getattr(c, "placed_ref", None)    # placed in a saved map: keep the area it covered (search box)
+            ref = c.room_refs[pr] if (pr is not None and getattr(c, "room_refs", None)) else None
+            rs.update(map=c.map, n=-1, visit=tuple(ref["visit"]) if ref else None)
+        x, y = c.pose[0], c.pose[1]
+        v = rs["visit"] or (x, y, x, y)
+        rs["visit"] = (min(v[0], x), min(v[1], y), max(v[2], x), max(v[3], y))
+        if c.map.n_pts != rs["n"] and (rs["n"] < 0 or now - rs["t"] >= 30.0):
+            try:
+                if rs["n"] < 0 and getattr(c, "placed_ref", None) != 0 and os.path.exists(C.ROOM_MAP_PATH):
+                    os.replace(C.ROOM_MAP_PATH, C.ROOM_MAP_PREV)   # a new frame: keep the old map as the fallback
+                    self.get_logger().warning("room map: a new frame (%s) - the old map is kept as %s"
+                                              % ((getattr(c, "placement", None) or {}).get("how"), C.ROOM_MAP_PREV))
+                C.save_room_map(c.map.points(), rs["visit"])
+                rs.update(n=c.map.n_pts, t=now)
+            except Exception as e:                       # noqa: BLE001
+                self.get_logger().error("room map NOT saved: %s" % e)
+        if rs["n"] >= 0:                                 # where it is parked, in the saved map's frame
+            p, hl = c.pose, self.hint_last
+            if hl is None or math.hypot(p[0] - hl[0], p[1] - hl[1]) > 10.0 or abs(C.norm(p[2] - hl[2])) > 1.0:
+                try:
+                    C.save_last_pose(p)
+                    self.hint_last = tuple(p)
+                except Exception as e:                   # noqa: BLE001
+                    self.get_logger().error("last pose NOT saved: %s" % e)
 
     def _publish(self):
-        p = self.pose()
-        if p is None:
-            return
+        x, y, h = self.core.pose
         m = PoseStamped()
-        m.header.stamp = self.get_clock().now().to_msg(); m.header.frame_id = "arena"
-        m.pose.position.x = p[0] / 1000.0; m.pose.position.y = p[1] / 1000.0
-        h = math.radians(p[2])
-        m.pose.orientation.z = math.sin(h / 2.0); m.pose.orientation.w = math.cos(h / 2.0)
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = "arena"
+        m.pose.position.x = x / 1000.0
+        m.pose.position.y = y / 1000.0
+        r = math.radians(h)
+        m.pose.orientation.z = math.sin(r / 2.0)
+        m.pose.orientation.w = math.cos(r / 2.0)
         self.p_pose.publish(m)
         self.p_pose2.publish(m)
-        st = {"x_mm": round(p[0], 1), "y_mm": round(p[1], 1), "h_deg": round(p[2], 1),
-              "fix_age_s": None if self.last_fix is None else round(time.time() - self.last_fix, 1),
-              "world_landmarks": len(self.world), "fix": self.fix_info}
+
+    def _status(self):
+        now = time.monotonic()
+        c = self.core
+        ok = c.pose_ok(now)
+        x, y, h = c.pose
+        st = {"x_mm": round(x, 1), "y_mm": round(y, 1), "h_deg": round(h, 1),
+              "fix_age_s": round(now - c.last_ok_t, 1) if c.last_ok_t > 0 else None,
+              "world_landmarks": 0,
+              # m1_run.live_pose and Cortex read fix.ok / fix.why
+              "fix": {"ok": bool(ok), "why": (c.fix_info.get("why") or ("scan fix" if c.fix_info.get("ok") else "?"))},
+              "mode": "any-position (boot: placed in the saved room map; Reset Pose = HOME)",
+              "placement": getattr(c, "placement", None),
+              "room": c.map_info, "score": None if c.last_score is None else round(c.last_score, 3),
+              "fixes": c.n_fix, "rejected": c.n_rej, "keyframes": c.n_kf,
+              "from_wheels_mm": round(math.hypot(x - c.dr[0], y - c.dr[1]), 1),
+              "driven_mm": round(c.driven),
+              "heading_check_deg": (round(c.hdiff[-1][1], 1) if getattr(c, "hdiff", None) else None),
+              "turns_closed": getattr(c, "n_tc", 0), "last_turn": getattr(c, "last_tc", None),
+              "home_mark": c.home_ref is not None, "home_check": getattr(c, "home_check", None),
+              # 2026-11-21: a check is only about NOW if the wheels have not moved since it was taken
+              "home_check_fresh": (getattr(c, "home_check", None) is not None
+                                   and c.driven - getattr(c, "home_check_driven", -1e9) < 50.0),
+              "home_check_age_s": (round(now - c.home_check_t) if getattr(c, "home_check_t", None) is not None
+                                   else None),
+              "locked": c.locked(time.monotonic())}
+        blocked, why = lidar_health.assess(getattr(self, "recent_scans", []))
+        st["lidar_blocked"] = why if blocked else None
         self.p_stat.publish(String(data=json.dumps(st)))
 
     def _pub_world(self):
-        self.p_lm.publish(String(data=json.dumps({"landmarks": self.world,
-                                                  "home": {"x": HOME[0], "y": HOME[1], "h": HOME[2]}})))
+        self.p_lm.publish(String(data=json.dumps({"landmarks": [],
+                                                  "home": {"x": C.HOME[0], "y": C.HOME[1], "h": C.HOME[2]}})))
 
 
 def main():
@@ -291,9 +230,11 @@ def main():
     n = Pose()
     try:
         rclpy.spin(n)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
-    n.destroy_node(); rclpy.shutdown()
+    finally:
+        n.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

@@ -27,8 +27,11 @@ LEFT_MAX = 60.0          # ... and no further round than this. The first draft
                          # chose an object at +132 deg (829 mm) over M1 at
                          # +22. Turning left, M1 is the FIRST object met.
 M1_MM = (700.0, 1500.0)
-M1_W = (50.0, 320.0)
+M1_W = (float(__import__("os").environ.get("M1_MIN_W", "50")), 320.0)
 TRACK_GATE = 15.0
+import os as _os
+M1_MIN_N = int(_os.environ.get("M1_MIN_N", "4"))   # venue override; 4 = proven
+LEFT_MAX = float(_os.environ.get("M1_LEFT_MAX", LEFT_MAX))   # venue override: M1 moved round to +116 deg 2026-10-25
 LIDAR_TOL = 2.0
 CAM_TOL = 8.0
 CAM_LABELS = {"potted plant", "vase"}
@@ -43,13 +46,15 @@ def m1_lidar(perc, chassis, left_of=None, near=None):
             continue
         for (b, r, w, n) in perc.clusters(s):
             b = G.norm_deg(b)
-            if n < 4 or not (M1_MM[0] <= r <= M1_MM[1]) or not (M1_W[0] <= w <= M1_W[1]):
+            if _os.environ.get("M1_DEBUG") and -10 < b < 60: print("   cluster %+.1f deg %.0f mm w %.0f n %d" % (b, r, w, n))
+            if n < M1_MIN_N or not (M1_MM[0] <= r <= M1_MM[1]) or not (M1_W[0] <= w <= M1_W[1]):
                 continue
             if left_of is not None and not (left_of < b <= LEFT_MAX):
                 continue
             if near is not None and abs(b - near) > TRACK_GATE:
                 continue
             hits.append((b, r, w))
+    if _os.environ.get("M1_DEBUG"): print("   hits", hits, "M1_MM", M1_MM, "left_of", left_of, "near", near)
     if len(hits) < 2:
         return None
     # tracking: closest to where it should be; acquiring: the FIRST one met

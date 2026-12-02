@@ -81,6 +81,9 @@ def main():
         if not ok:
             log("PRE-FLIGHT FAILED - not driving.")
             return 1
+        # 2026-10-26 operator ("stop all these dumb rules"): a stale CAMERA never blocks
+        # M2 - its camera check only logs (CONFIRM_REQUIRED is off). Other notes still do.
+        notes = [n for n in notes if not n.startswith("camera")]
         if notes and a.run and not a.force:
             print("\nPre-flight passed with notes. Re-run with --force to "
                   "drive anyway.")

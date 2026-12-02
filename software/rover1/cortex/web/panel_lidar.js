@@ -1,873 +1,703 @@
-/* panel_lidar - the D500 scanner drawn on the ARENA, not as a bare polar plot.
+/* panel_lidar - ROVER 2 page ("R2" tab). Rebuilt 2026-11-22 (operator: "use the EXACT same geometry and layout" as the
+ * Map page - with Rover 2's own position - "a better understanding and less conflicts").
  *
- * The scan arrives in the ROVER's frame. Rover 1 has NO LOCALISATION - nothing
- * publishes where it is - so the scan is drawn from an ASSUMED pose (HOME,
- * heading 90 deg) and the panel says so. Drawing it as if the pose were known
- * would make a map that looks authoritative and is not, which is worse than a
- * plot with no arena at all.
+ * GEOMETRY = the Map page's, exactly: the CARPET frame (mm), the same view box (computed from the same site config the
+ * Map page uses), the same 100 mm grid / 1 m bright lines / range ring / zone rings with crosshairs + coordinates.
+ * Rover 2's own frame is the carpet shifted by the arena origin the backend sends (fixed.arena.x0/y0 = -255.5/-188.5),
+ * so every Rover 2 number (pose, zones, route, LiDAR) is drawn and PRINTED in carpet mm - the same numbers the Map
+ * page prints for Rover 1. Rover 2's HOME lands on the Map page's own "rover2" HOME (1098, 346).
  *
- * M1 and M2 are the mission stack's own constants, carried through
- * panel_lidar.py verbatim. M3 and the water refill point are PLACEHOLDERS and
- * are drawn dashed with a "?" so they cannot be mistaken for measured values.
+ * LAYOUT = the Map page's: arena hard left | what it SEES + what it THINKS | RUN column.
  *
- * The scan comes straight from the rover over rosbridge, not through panel
- * state: ~500 rays at 10 Hz in the SSE snapshot would be broadcast to every
- * client on every tick.
+ * LESS CONFLICT (2026-11-22):
+ *  - one water truth: the SPRAY COUNT (operator 11-20: no level sensor on Rover 2) - the level node's ml / % is gone
+ *  - M1 / M2 drawn where Rover 2 DRIVES (its geometry.py), not the backend's stale copy (M2 was 12 cm off)
+ *  - the HOME line reports the last HOME-mark check as information (operator 11-21: flag only, never a nag)
+ *  - no "undefined" in the position line: the pose node reports a scan-match score, not landmarks
  *
  * mount(root, api) -> { update(state), destroy() }
  */
 import { connect, release, subscribe } from './ros.js';
-import { buildGrid, plan, GRID_RES, ROUTE_CLEARANCE } from './planner.js';
-
+import { problemFrom, problemBanner } from './problem.js';
 const PANEL = 'lidar';
-const FETCH_MS = 200;
 
-/* OBSTACLE DETECTION
- * The zones and HOME are FIXED; obstacles move between runs, so they are
- * detected rather than configured. Method and constants are Rover 2's, from
- * INTERNATIONALS_ROVER2.py - a scan return is an obstacle if it is inside the
- * arena, not near a waypoint, and not near a wall. Everything left is
- * clustered.
- *
- * WAYPOINT_EXCLUDE is 150 mm there. A zone is 131 mm in radius, so 150 clears
- * the vase itself with 19 mm to spare - tight, deliberately: the point is to
- * still SEE an obstacle standing close to a zone.
- */
-const WAYPOINT_EXCLUDE_MM = 150;
-const WALL_MARGIN_MM = 30;      // returns this close to a wall ARE the wall
-const CLUSTER_RADIUS_MM = 220;  // CLUSTER_RADIUS_MM
-const MIN_CLUSTER_PTS = 3;      // fewer than this is noise, not an object
-const MAX_CLUSTERS = 30;
-const RANGES = [1000, 2000, 4000, 8000, 12000];
+// Where Rover 2 DRIVES (R2 frame, mm) = ~/m2-flawless/fpms_rover2/fpms_rover2/geometry.py ZONES (2026-11-22).
+// The backend's fixed.zones still carries M2 at (911, 1292) - 12 cm from where the rover goes.
+const R2_ZONES = { M1: { x: 432.0, y: 1815.0 }, M2: { x: 1027.0, y: 1247.0 } };
+const PAD = 140;                      // view margin, mm (Map page)
+const STALE_MS = 3000;
+const SCAN_FLOOR_M = 0.17;
 
 const CSS = `
-.flid{display:grid;gap:var(--s3,14px);grid-template-columns:minmax(420px,1.7fr) minmax(230px,1fr)}
-@media(max-width:980px){.flid{grid-template-columns:1fr}}
-.flid .wide{grid-column:1/-1}
-.flid .plotwrap{position:relative;background:var(--panel2);border:1px solid var(--line);
-  border-radius:10px;overflow:hidden;aspect-ratio:5/4}
-.flid canvas{display:block;width:100%;height:100%}
-.flid .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:baseline}
-.flid .kv dt{color:var(--muted);font-size:12px}
-.flid .kv dd{margin:0;font-variant-numeric:tabular-nums;color:var(--text);font-size:12px}
-.flid .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
-.flid .rbtn{font:500 11px/1 system-ui;padding:5px 9px;border-radius:6px;cursor:pointer;
-  background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
-.flid .rbtn.on{color:var(--accent);border-color:var(--accent)}
-.flid .stat{position:absolute;left:10px;top:10px;font:500 11px/1.5 ui-monospace,monospace;
-  color:var(--muted);background:rgba(0,0,0,.5);padding:5px 8px;border-radius:6px;
-  pointer-events:none}
-.flid .stat.ok{color:var(--ok)} .flid .stat.bad{color:var(--bad)}
-.flid .warn{position:absolute;right:10px;top:10px;font:500 10px/1.4 ui-monospace,monospace;
-  color:var(--warn);background:rgba(0,0,0,.5);padding:4px 8px;border-radius:6px;
-  pointer-events:none;text-align:right}
-.flid h3{font:600 11px/1.4 system-ui;letter-spacing:.07em;text-transform:uppercase;
-  color:var(--muted);margin:14px 0 6px}
+.r2map{display:grid;gap:10px;grid-template-columns:auto minmax(260px,1fr) 300px;
+  height:calc(100vh - 150px);min-height:460px}
+@media(max-width:980px){.r2map{grid-template-columns:minmax(0,1fr);height:auto}
+  .r2map .box{aspect-ratio:auto;height:62vh}}
+.r2map .box{position:relative;background:#020711;border:1px solid var(--line,#28506f);
+  border-radius:6px;min-height:360px;overflow:hidden;height:100%;aspect-ratio:1580/2230}
+.r2map .senses{display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;overflow:hidden}
+.r2map .senses .card{flex:0 0 auto}
+.r2map .cam{position:relative}
+.r2map .cam img{display:block;width:100%;border-radius:4px;background:#020711;max-height:min(30vh,320px);object-fit:contain}
+.r2map .cam canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.r2map .sline{font:500 13px/1.5 system-ui;color:#cfeaff;margin-top:6px}
+.r2map .senses .think{flex:1 1 0;min-height:130px;display:flex;flex-direction:column}
+.r2map .feed{flex:1;overflow:auto;font:500 14px/1.45 system-ui;color:#e8f7ff;min-height:0}
+.r2map .feed div{padding:4px 0;border-bottom:1px solid rgba(40,80,111,.35)}
+.r2map .feed .t{color:#7d8fa0;font:500 10px ui-monospace,monospace;margin-right:7px}
+.r2map .feed .where{color:#9be7ff}.r2map .feed .see{color:#d6f5c8}.r2map .feed .mind{color:#ffffff;font-weight:600}
+.r2map .feed .do{color:#ffd27a}.r2map .feed .alert{color:#ff9db1}.r2map .feed .water{color:#7fd4ff}
+.r2map .box canvas{position:absolute;inset:0;width:100%;height:100%}
+.r2map .side{display:flex;flex-direction:column;gap:10px;min-width:0;overflow:auto}
+.r2map .card{background:var(--card,#071629);border:1px solid var(--line,#28506f);border-radius:6px;padding:10px 12px}
+.r2map h3{font:700 11px/1.4 system-ui;letter-spacing:.12em;text-transform:uppercase;color:var(--head,#00b7ff);
+  margin:0 0 8px;border-bottom:1px solid var(--line,#28506f);padding-bottom:4px}
+.r2map .bad{color:#ff4b70}.r2map .ok{color:#3af07a}.r2map .warn{color:#ffbf00}
+.r2map .badge{position:absolute;left:8px;top:8px;z-index:5;background:rgba(4,14,26,.88);border:1px solid var(--line,#28506f);
+  border-radius:4px;padding:5px 8px;font:600 11px/1.5 ui-monospace,monospace;color:#e8f7ff;white-space:pre}
+.r2map .absent{position:absolute;inset:0;display:none;pointer-events:none;align-items:center;justify-content:center;z-index:4;
+  background:rgba(2,7,17,.72);color:#ff4b70;font:800 15px/1.4 system-ui;letter-spacing:.08em;text-align:center;padding:20px}
+.r2map .absent.on{display:flex}
+.r2map .runrow{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.r2map button{font:700 12px/1 system-ui;letter-spacing:.05em;padding:10px 8px;border-radius:5px;
+  border:1px solid var(--line,#28506f);background:#0e2942;color:#e8f7ff;cursor:pointer}
+.r2map button:hover:not(:disabled){border-color:#00b7ff}
+.r2map button:disabled{opacity:.4;cursor:not-allowed}
+.r2map button.go{background:#0d3a22;border-color:#1c5c3a;color:#3af07a;grid-column:1/-1;font-size:15px;padding:14px}
+.r2map button.stop{background:#3a1220;border-color:#ff4b70;color:#ff9db1;grid-column:1/-1;font:800 16px/1 system-ui;padding:15px}
+.r2map button.on{background:rgba(255,191,0,.18);border-color:#ffbf00;color:#ffbf00}
+.r2map button.small{padding:6px 7px;font-size:11px}
+.r2map .runmsg{font:500 11px/1.5 ui-monospace,monospace;color:#98d4ff;margin-top:6px;min-height:16px;word-break:break-word}
+.r2map .tags{display:flex;flex-wrap:wrap;gap:5px}
+.r2map .tag{font:600 10.5px/1.6 ui-monospace,monospace;padding:1px 7px;border-radius:4px;border:1px solid #28506f;color:#98d4ff}
+.r2map .tag.ok{color:#3af07a;border-color:#1c5c3a}.r2map .tag.warn{color:#ffbf00;border-color:#6b5310}
+.r2map .tag.bad{color:#ff4b70;border-color:#7a2238}
+.r2map .big{font:800 26px/1.1 system-ui;font-variant-numeric:tabular-nums;color:#e8f7ff}
+.r2map .note{font:500 11px/1.5 ui-monospace,monospace;color:#98d4ff}
+.r2map input{background:#071526;color:#d8ecff;border:1px solid #28506f;border-radius:4px;padding:5px 6px;
+  font:500 12px ui-monospace,monospace;min-width:0;box-sizing:border-box}
 `;
 
 function h(tag, attrs = {}, kids = []) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'text') e.textContent = v;
-    else if (k === 'class') e.className = v;
-    else e.setAttribute(k, v);
+    if (k === 'text') e.textContent = v; else if (k === 'class') e.className = v; else e.setAttribute(k, v);
   }
   for (const c of [].concat(kids)) if (c) e.append(c);
   return e;
 }
-const DASH = '—';
-const fmt = (v, unit = '', dp = 0) =>
-  (v === null || v === undefined || Number.isNaN(v)) ? DASH
-    : (typeof v === 'number' ? v.toFixed(dp) : String(v)) + unit;
+const R = (deg) => deg * Math.PI / 180;
+function rot(x, y, deg) { const c = Math.cos(R(deg)), s = Math.sin(R(deg)); return [c * x - s * y, s * x + c * y]; }
 
 export function mount(root, api = {}) {
-  // Hoisted: subscription callbacks can fire before mount() returns.
-  let dead = false;
-  let scanUrl = null;
-  let rosUrl = null, rosWired = false, unsub = null, unsubPose = null, onStatus = null;
-  let stTopic = '/scan', stType = 'sensor_msgs/msg/LaserScan';
-  let poseTopic = '/rover/arena_pose', poseType = 'geometry_msgs/msg/PoseStamped';
-  // LIVE pose in arena mm from odom_node. null until it arrives, and the panel
-  // says which it is using - a map drawn from an assumed pose that is silently
-  // wrong is worse than one that admits it does not know.
-  let pose = null, poseAt = 0;
-  // Rover 2, read the same way Rover 1 reads itself. null until it publishes.
-  let rover2 = null, r2pose = null, r2At = 0, r2Wired = false, unsubR2 = null, r2Status = null;
-  let rosAt = 0, source = 'connecting';
-  let rosTimes = [], rosEverUp = false, wasFresh = false;
-  const mountedAt = Date.now();
-  let last = null, lastErr = null, timer = null, inflight = null;
-  let arena = null, markers = [], body = null;
-  let showScan = true, showMarkers = true, showObs = true, showPlan = true;
-  let obstacles = [];
-  let route = null;
-  // Rover 1's body is NOT measured. This is Rover 2's ROBOT_W/2 - the same
-  // figure its own planner uses (ROBOT_RADIUS = ROBOT_W / 2 = 260/2).
-  //
-  // NOT the circumscribed radius of 239. That is the right number for a rover
-  // ROTATING IN PLACE, but 239 + 90 clearance is 329 mm of inflation on a
-  // 1000 mm arena, which leaves so little free space that the planner has to
-  // relocate the start halfway across the field. Rover 2's own file already
-  // flags its 90 mm clearance as "too tight for 230mm chassis", so treat both
-  // numbers as provisional until Rover 1 is measured.
-  let robotRadius = 130;
-  let lastPlanAt = 0;
-  // Which end of the arena the operator is standing at. The stored geometry
-  // puts the zones at high y; someone facing the arena from the far side sees
-  // them at the BOTTOM. This is a view preference, never a change to the data.
-  // The ROVERS are bottom-left and bottom-right; the zones are the far row
-  // they drive towards. So low y renders at the bottom - the conventional
-  // view, start near, goal ahead. Flip swaps to the far-side vantage.
-  let flip = false;
-  let maxRange = 4000;
+  const style = h('style', { text: CSS });
+  const el = h('div', { class: 'r2map' });
+  root.replaceChildren(style, el);
 
-  const el = h('div', { class: 'flid' });
-  root.replaceChildren(h('style', { text: CSS }), el);
+  // ------------------------------------------------------------ the map box
+  const cg = h('canvas');            // static: grid, zones, HOME
+  const cd = h('canvas');            // live: LiDAR, route, rover
+  const badge = h('div', { class: 'badge', text: 'Rover 2 - waiting for its position...' });
+  const absent = h('div', { class: 'absent' });
+  const box = h('div', { class: 'box' }, [cg, cd, badge, absent]);
+  const gc = cg.getContext('2d'), dc = cd.getContext('2d');
 
-  const cv = h('canvas');
-  const overlay = h('div', { class: 'stat', text: 'connecting…' });
-  const warnBox = h('div', { class: 'warn' });
-  const plot = h('div', { class: 'plotwrap' }, [cv, overlay, warnBox]);
+  // ------------------------------------------------------------ senses (camera + thinking)
+  const CAM_URL = 'http://192.168.50.105:8095/api/camera/frame.jpg';
+  const withCam = !(api && api.noCamera);
+  const camImg = h('img', { alt: 'Rover 2 camera' });
+  const camOv = h('canvas');
+  const camLine = h('div', { class: 'sline', text: 'connecting to the Rover 2 camera...' });
+  const feed = h('div', { class: 'feed' });
 
-  const kvEl = h('dl', { class: 'kv' });
-  const mkEl = h('dl', { class: 'kv' });
-  const obsEl = h('dl', { class: 'kv' });
-  const rangeRow = h('div', { class: 'row' });
-  const toggleRow = h('div', { class: 'row' });
-  const btnRefresh = h('button', { class: 'rbtn', type: 'button', text: 'Refresh rover' });
-  const missionRow = h('div', { class: 'row' });
-  // Said in the UI, not just in a comment: these act on Rover 2 over ssh.
-  // Rover 1 has no mission service - nothing FPMS is deployed on it - so there
-  // are no Rover 1 mission buttons to put here.
-  const missionNote = h('div', { class: 'small muted', text:
-    'These command ROVER 2 over ssh, not Rover 1. Rover 1 has no mission '
-    + 'service deployed.' });
-  const btnScan = h('button', { class: 'rbtn on', type: 'button', text: 'Scan' });
-  const btnMk = h('button', { class: 'rbtn on', type: 'button', text: 'Markers' });
-  const btnFlip = h('button', { class: 'rbtn', type: 'button', text: 'Flip view' });
-  const btnObs = h('button', { class: 'rbtn on', type: 'button', text: 'Obstacles' });
-  const btnPlan = h('button', { class: 'rbtn on', type: 'button', text: 'Route' });
-  toggleRow.append(btnScan, btnMk, btnObs, btnPlan, btnFlip, btnRefresh);
+  // ------------------------------------------------------------ RUN column
+  const pHs = h('span', { class: 'tag', text: 'link --' });
+  const pBatt = h('span', { class: 'tag', text: 'battery --' });
+  const pPose = h('span', { class: 'tag', text: 'position --' });
+  const pScan = h('span', { class: 'tag', text: 'LiDAR --' });
+  const pCam = h('span', { class: 'tag', text: 'camera --' });
+  const pHome = h('span', { class: 'tag', text: 'HOME --' });
+  const pRun = h('span', { class: 'tag', text: 'idle' });
+  const bStop = h('button', { class: 'stop', text: '■ STOP' });
+  const bM2 = h('button', { class: 'go', text: '▶ M2 FULL' });
+  const bM1 = h('button', { class: 'go', text: '▶ M1 FULL' });
+  const bFirewall = h('button', { class: 'go', text: '▶ FIREWALL' });
+  const bRefill = h('button', { class: 'go', text: '▶ REFILL' });
+  const bPre = h('button', { text: 'PRE-FLIGHT' });
+  const bReady = h('button', { text: 'ROBOT READY' });
+  const bReset = h('button', { text: 'RESET POSE' });
+  const bSetHome = h('button', { text: 'SET HOME HERE' });
+  const bAuto = h('button', { text: 'SENSORS: --' });
+  const bCam = h('button', { text: 'REFRESH CAMERA' });
+  bCam.style.display = 'none';
+  const msg = h('div', { class: 'runmsg' });
+  const preBox = h('div', { class: 'runmsg' });
+  const autoWhy = h('div', { class: 'runmsg' });
+  const prob = problemBanner();
+  let startErr = null;
 
-  const side = h('div', { class: 'card' }, [
-    h('h2', { text: 'Scanner' }), kvEl,
-    h('h3', { text: 'Markers (fixed)' }), mkEl,
-    h('h3', { text: 'Obstacles (detected)' }), obsEl,
-    h('h3', { text: 'Scan range' }), rangeRow,
-    h('h3', { text: 'View' }), toggleRow,
-    h('h3', { text: 'Mission — ROVER 2' }), missionNote, missionRow,
-  ]);
-  const info = h('div', { class: 'card wide note', 'data-detail': 'full' });
-  el.append(plot, side, info);
+  // WATER: one truth - the spray count (no level sensor on Rover 2, operator 2026-11-20)
+  const waterBig = h('div', { class: 'big', text: '--' });
+  const waterLine = h('div', { class: 'note' });
+  const bTankFull = h('button', { text: 'TANK FULL', title: 'You filled the tank by hand: the count goes back to 0 of 3.' });
+  // MANUAL: pumps + arm (operator 2026-10-27), same backend actions as before
+  const inStyle = 'width:58px';
+  const pumpSecs = h('input', { type: 'number', min: '0.1', max: '10', step: '0.5', value: '2', style: inStyle });
+  const bSpray = h('button', { class: 'small', text: 'Spray' });
+  const bFill = h('button', { class: 'small', text: 'Refill pump' });
+  const bPumpStop = h('button', { class: 'small', text: 'Stop pumps' });
+  const bPumpReset = h('button', { class: 'small', text: 'Reset pumps (60 s)', title: 'A pump went silent: the water board sleeps 60 s. No replug.' });
+  const armVal = h('b', { text: '90', style: 'font-variant-numeric:tabular-nums;min-width:28px;display:inline-block;color:#e8f7ff' });
+  const armSlider = h('input', { type: 'range', min: '0', max: '180', step: '5', value: '90', style: 'flex:1' });
+  const bArmSend = h('button', { class: 'small', text: 'Move arm' });
+  const armPresets = [[180, 'Up 180'], [90, 'Mid 90'], [45, '45'], [0, 'Down 0']]
+    .map(([a, t]) => { const b = h('button', { class: 'small', text: t }); b.onclick = () => arm(a); return b; });
+  const manualMsg = h('div', { class: 'runmsg' });
 
-  const rbtns = RANGES.map((r) => {
-    const b = h('button', { class: 'rbtn', type: 'button', text: (r / 1000) + ' m' });
-    b.addEventListener('click', () => { maxRange = r; paintButtons(); draw(); });
-    rangeRow.append(b);
-    return { r, b };
-  });
-  function paintButtons() {
-    for (const x of rbtns) x.b.className = 'rbtn' + (x.r === maxRange ? ' on' : '');
+  el.append(
+    box,
+    h('div', { class: 'senses' }, [
+      withCam ? h('div', { class: 'card' }, [h('h3', { text: 'What I see - camera + LiDAR' }), h('div', { class: 'cam' }, [camImg, camOv]), camLine]) : null,
+      h('div', { class: 'card think' }, [h('h3', { text: 'Rover 2 thinking' }), feed]),
+    ]),
+    h('div', { class: 'side' }, [
+      h('div', { class: 'card' }, [h('h3', { text: 'Run' }),
+        h('div', { class: 'runrow' }, [bStop, bM2, bM1, bFirewall, bRefill, bReset, bSetHome, bAuto, bCam]   /* 2026-12-02 operator: PRE-FLIGHT + ROBOT READY removed */),
+        prob.el, msg, preBox, autoWhy]),
+      h('div', { class: 'card' }, [h('h3', { text: 'Status' }), h('div', { class: 'tags' }, [pRun, pHs, pBatt, pPose, pScan, pCam, pHome])]),
+      h('div', { class: 'card' }, [h('h3', { text: 'Water' }), waterBig, waterLine, h('div', { style: 'margin-top:6px' }, [bTankFull])]),
+      h('div', { class: 'card' }, [h('h3', { text: 'Manual: pumps + arm' }),
+        h('div', { style: 'display:flex;gap:5px;align-items:center;flex-wrap:wrap' }, [pumpSecs, h('span', { class: 'note', text: 's' }), bSpray, bFill, bPumpStop, bPumpReset]),
+        h('div', { style: 'display:flex;gap:6px;align-items:center;margin-top:8px' }, [h('span', { class: 'note', text: 'Arm' }), armSlider, armVal, bArmSend]),
+        h('div', { style: 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px' }, armPresets),
+        h('div', { class: 'note', text: '0 = lowest (in the water), 180 = highest. ~2-4 s to arrive.' }),
+        manualMsg]),
+    ]),
+  );
+
+  // ------------------------------------------------------------ state
+  let fixed = null, mapCfg = null, ros = null, ROSLIB = null, rbUrl = null, dead = false;
+  let OFF = [255.5, 188.5];                    // R2 frame -> carpet frame (from fixed.arena)
+  let pose = null, poseAt = 0, status = null, scan = null, scanAt = 0;
+  let camFrames = null, camFramesAt = 0, camAt = 0, fused = null, fusedAt = 0;
+  let batt = null, battAt = 0;
+  let route = { plans: [], legs: [], ret: [] }, routeSeq = -2, lastSeq = -1, running = false;
+  let water = { sprays: null, per: 3, auto: null };
+  let linkState = 'connecting', linkErr = '', sensorsOn = null;
+  const unsubs = [];
+  const C = (x, y) => [x + OFF[0], y + OFF[1]];         // R2 -> carpet
+  const homeR2 = () => (fixed && fixed.home) || { x: 842.5, y: 157.5, h: 90 };
+  const body = () => (fixed && fixed.body) || { front: 200, back: 120, half: 130 };
+
+  function say_(t, bad) {
+    msg.textContent = t || ''; msg.style.color = bad ? '#ff4b70' : '#98d4ff';
+    if (bad && t) startErr = { what: t, fix: 'Press ROBOT READY, wait for the tick, then try again. If a mission is still running, press STOP first.' };
   }
-  paintButtons();
+  async function call(panel, action, params) {
+    if (!api.call) { say_('this panel needs the Cortex action API', true); return null; }
+    try { const r = await api.call(panel, action, params || {}); say_(''); return r; }
+    catch (e) { say_(e.message, true); return null; }
+  }
 
-  btnScan.addEventListener('click', () => {
-    showScan = !showScan; btnScan.className = 'rbtn' + (showScan ? ' on' : ''); draw();
-  });
-  btnMk.addEventListener('click', () => {
-    showMarkers = !showMarkers; btnMk.className = 'rbtn' + (showMarkers ? ' on' : ''); draw();
-  });
-  btnObs.addEventListener('click', () => {
-    showObs = !showObs; btnObs.className = 'rbtn' + (showObs ? ' on' : ''); draw();
-  });
-  btnPlan.addEventListener('click', () => {
-    showPlan = !showPlan; btnPlan.className = 'rbtn' + (showPlan ? ' on' : '');
-    if (showPlan) replan();
-    draw();
-  });
-  btnFlip.addEventListener('click', () => {
-    flip = !flip; btnFlip.className = 'rbtn' + (flip ? ' on' : ''); draw();
-  });
-  // Borrowed from the Control tab: forces the rover poll rather than waiting
-  // for the next 2 s tick.
-  btnRefresh.addEventListener('click', async () => {
-    if (!api.call) return;
-    btnRefresh.disabled = true; btnRefresh.textContent = 'Refreshing…';
-    try { await api.call('control', 'refresh', {}); }
-    catch (e) { /* the Control tab shows the reason */ }
-    finally { btnRefresh.disabled = false; btnRefresh.textContent = 'Refresh rover'; }
-  });
+  // ------------------------------------------------------------ buttons (unchanged actions)
+  function run(mode, label) {
+    if (!window.confirm('This MOVES THE ROVER.\n\n' + label + '\n\nArena clear? You can reach the rover?\n\nStart it?')) return;
+    call('mission', 'start', { mode });
+  }
+  bM2.onclick = () => run('go', 'M2 - the full proven mission');
+  bM1.onclick = () => run('m1', 'M1 - to M1, spray, home');
+  bFirewall.onclick = () => run('firewall', 'FIREWALL - drive to M1, then spray 6 s while reversing home. It sprays while moving: keep people behind the rover clear.');
+  bRefill.onclick = () => run('refill', 'Water refill - turn, dip the tube, fill, come back');
+  bStop.onclick = () => call('mission', 'stop', {});
+  bReady.onclick = async () => { const r = await call(PANEL, 'ready', {}); if (r) say_('checking...'); };
+  bAuto.onclick = () => call('mission', 'sensors', { on: !sensorsOn });
+  bPre.onclick = async () => { const r = await call('mission', 'preflight', {}); if (r) preBox.textContent = 'checking everything (~30 s)...'; };
+  bCam.onclick = () => {
+    if (!window.confirm('The camera looks frozen.\n\nRefresh it by restarting the rover agent? That also drops the LiDAR for a few seconds.')) return;
+    call('mission', 'restart', { unit: 'fpms-rover-agent' });
+  };
+  bReset.onclick = () => {
+    if (!ros || !ROSLIB) { say_('not connected to the rover', true); return; }
+    if (!window.confirm('Reset Pose\n\nIs Rover 2 sitting on its HOME mark, facing forward?\n\nIt re-learns the room here - keep it still ~20 s.')) return;
+    new ROSLIB.Topic({ ros, name: '/fpms/pose/reset', messageType: 'std_msgs/msg/String' }).publish({ data: 'home' });
+    say_('Reset Pose sent - keep the rover still while it learns the room');
+  };
+  bSetHome.onclick = () => {
+    if (!ros || !ROSLIB) { say_('not connected to the rover', true); return; }
+    if (!window.confirm('Set HOME here\n\nThis saves the rover\'s CURRENT spot as the HOME mark.\n\nOnly in a new room, or with the rover EXACTLY on HOME, facing forward. Continue?')) return;
+    new ROSLIB.Topic({ ros, name: '/fpms/pose/reset', messageType: 'std_msgs/msg/String' }).publish({ data: 'sethome' });
+    say_('HOME mark being saved here - keep the rover still for 3 s');
+  };
+  async function pump(which) {
+    const secs = parseFloat(pumpSecs.value);
+    if (which !== 'stop' && which !== 'reset' && !(secs >= 0.1 && secs <= 10)) { manualMsg.textContent = 'seconds: 0.1 to 10'; return; }
+    manualMsg.textContent = which === 'stop' ? 'stopping pumps...' : which === 'reset' ? 'resetting pumps (water board sleeps 60 s)...' : which + ' pump ' + secs + ' s...';
+    const r = await call('mission', 'pump', { which, secs });
+    manualMsg.textContent = r ? (r.detail || 'done') : 'refused - see the message above';
+  }
+  async function arm(angle) {
+    armSlider.value = String(angle); armVal.textContent = String(angle);
+    manualMsg.textContent = 'arm -> ' + angle + '...';
+    for (const b of [bArmSend, ...armPresets]) b.disabled = true;
+    const r = await call('mission', 'arm', { angle });
+    for (const b of [bArmSend, ...armPresets]) b.disabled = running;
+    manualMsg.textContent = r ? ('arm at ' + r.angle) : 'refused - see the message above';
+  }
+  armSlider.oninput = () => { armVal.textContent = armSlider.value; };
+  bSpray.onclick = () => pump('spray');
+  bFill.onclick = () => pump('refill');
+  bPumpStop.onclick = () => pump('stop');
+  bPumpReset.onclick = () => pump('reset');
+  bArmSend.onclick = () => arm(parseInt(armSlider.value, 10));
+  bTankFull.onclick = async () => {
+    const r = await call('mission', 'tankfull', {});
+    if (r) think('water', 'Tank filled by hand - 0 of ' + water.per + ' sprays used.', 'tankfull', 0);
+  };
 
-  // ---- ROS -------------------------------------------------------------
-  const rosFresh = () => (Date.now() - rosAt) < 2000;
-  const poseFresh = () => pose && (Date.now() - poseAt) < 2000;
-  const r2Fresh = () => r2pose && (Date.now() - r2At) < 4000;
-
-  /* The lake sits BETWEEN THE TWO ROVERS, so it is derived, never stored.
-   * Returns null while either position is unknown - a guessed point on a map
-   * someone will drive from is worse than an empty one. */
-  function rover2Point() {
-    if (r2Fresh()) return { ...r2pose, live: true };
-    // Its station is where it was PUT. Good enough to place the lake, and
-    // flagged as a station rather than a position so nobody reads it as live.
-    if (rover2 && rover2.station) {
-      return { x: rover2.station.x, y: rover2.station.y,
-               hdg: rover2.station.heading_deg, live: false };
+  // ------------------------------------------------------------ geometry (the Map page's, exactly)
+  let scale = 1, ox = 0, oy = 0;
+  const now = () => Date.now();
+  const fresh = (t) => t && (now() - t) < STALE_MS;
+  const mmToPix = (x, y) => [ox + x * scale, oy - y * scale];
+  function isOpenSite() { const st = mapCfg && mapCfg.site; return !!st && st.bounds === null; }
+  function arenaWH() { const a = (mapCfg && mapCfg.arena) || { w: 1300, h: 1950 }; return [a.w, a.h]; }
+  function viewBox() {
+    const [AW, AH] = arenaWH();
+    if (!isOpenSite()) return [-PAD, -PAD, AW + PAD, AH + PAD];
+    // the Map page's open-site view, from ITS HOME (Rover 1's) and ITS markers - so both pages show the same window
+    const H1 = ((mapCfg && mapCfg.homes) || {}).rover1 || { x: 186, y: 245 };
+    let x0 = H1.x - 1500, x1 = H1.x + 1500, y0 = H1.y - 800, y1 = H1.y + 2400;
+    const mk = (mapCfg && mapCfg.markers) || {};
+    Object.keys(mk).forEach((n) => {
+      const z = mk[n];
+      if (!z || z.x == null || n === 'M2') return;
+      x0 = Math.min(x0, z.x - 500); x1 = Math.max(x1, z.x + 500);
+      y0 = Math.min(y0, z.y - 500); y1 = Math.max(y1, z.y + 500);
+    });
+    // ...and never cut off anything of Rover 2's
+    const own = [C(homeR2().x, homeR2().y), ...Object.values(R2_ZONES).map((z) => C(z.x, z.y))];
+    own.forEach(([x, y]) => { x0 = Math.min(x0, x - 300); x1 = Math.max(x1, x + 300); y0 = Math.min(y0, y - 300); y1 = Math.max(y1, y + 300); });
+    return [x0, y0, x1, y1];
+  }
+  function layout() {
+    const b = box.getBoundingClientRect();
+    const w = Math.max(60, Math.floor(b.width)), hh = Math.max(60, Math.floor(b.height));
+    [cg, cd].forEach((c) => { c.width = w; c.height = hh; });
+    const vb = viewBox(), vw = vb[2] - vb[0], vh = vb[3] - vb[1];
+    scale = Math.min(w / vw, hh / vh) * 0.96;
+    ox = w / 2 - ((vb[0] + vb[2]) / 2) * scale;
+    oy = hh / 2 + ((vb[1] + vb[3]) / 2) * scale;
+    drawStatic(); drawLive();
+  }
+  function labelAt(ctx, text, p) {       // keep labels inside the box: flip to the left near the right edge
+    const w = ctx.measureText(text).width;
+    const x = p[0] + 8 + w > ctx.canvas.width - 4 ? p[0] - 8 - w : p[0] + 8;
+    ctx.fillText(text, x, p[1] - 8);
+  }
+  function ring(ctx, p, rmm, col, lw) {
+    ctx.strokeStyle = col; ctx.lineWidth = lw || 2;
+    ctx.beginPath(); ctx.arc(p[0], p[1], Math.max(5, rmm * scale), 0, 6.2832); ctx.stroke();
+  }
+  function drawStatic() {
+    gc.clearRect(0, 0, cg.width, cg.height);
+    const [AW, AH] = arenaWH();
+    const vb = viewBox();
+    if (isOpenSite()) {
+      const g0 = mmToPix(vb[0], vb[3]), g1 = mmToPix(vb[2], vb[1]);
+      gc.fillStyle = 'rgba(0,40,30,.14)'; gc.fillRect(g0[0], g0[1], g1[0] - g0[0], g1[1] - g0[1]);
+      for (let x = Math.ceil(vb[0] / 100) * 100; x <= vb[2]; x += 100) {
+        const p = mmToPix(x, 0);
+        gc.strokeStyle = (x % 1000) ? 'rgba(80,190,255,.10)' : 'rgba(80,190,255,.38)';
+        gc.beginPath(); gc.moveTo(p[0], g0[1]); gc.lineTo(p[0], g1[1]); gc.stroke();
+      }
+      for (let y = Math.ceil(vb[1] / 100) * 100; y <= vb[3]; y += 100) {
+        const q = mmToPix(0, y);
+        gc.strokeStyle = (y % 1000) ? 'rgba(80,190,255,.10)' : 'rgba(80,190,255,.38)';
+        gc.beginPath(); gc.moveTo(g0[0], q[1]); gc.lineTo(g1[0], q[1]); gc.stroke();
+      }
+      const rr = Number(((mapCfg || {}).site || {}).range_mm) || 4000;
+      const hc = mmToPix(...C(homeR2().x, homeR2().y));
+      gc.strokeStyle = 'rgba(255,190,0,.45)'; gc.lineWidth = 1; gc.setLineDash([8, 6]);
+      gc.beginPath(); gc.arc(hc[0], hc[1], rr * scale, 0, 6.2832); gc.stroke(); gc.setLineDash([]);
+      gc.fillStyle = '#00ff88'; gc.font = 'bold 10px ui-monospace,monospace'; gc.textAlign = 'center';
+      gc.fillText('OPEN SITE "' + (((mapCfg || {}).site || {}).name || '?') + '" - no carpet edges', (g0[0] + g1[0]) / 2, g1[1] - 20);
+      gc.fillText('grid 100 mm, bright = 1 m   range ' + (rr / 1000).toFixed(1) + ' m from Rover 2 HOME', (g0[0] + g1[0]) / 2, g1[1] - 6);
+      gc.textAlign = 'left';
+    } else {
+      const a = mmToPix(0, AH), b = mmToPix(AW, 0);
+      gc.fillStyle = 'rgba(0,55,28,.18)'; gc.fillRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      for (let x = 0; x <= AW; x += 100) {
+        const p = mmToPix(x, 0);
+        gc.strokeStyle = (x % 500) ? 'rgba(80,190,255,.14)' : 'rgba(80,190,255,.34)';
+        gc.beginPath(); gc.moveTo(p[0], a[1]); gc.lineTo(p[0], b[1]); gc.stroke();
+      }
+      for (let y = 0; y <= AH; y += 100) {
+        const q = mmToPix(0, y);
+        gc.strokeStyle = (y % 500) ? 'rgba(80,190,255,.14)' : 'rgba(80,190,255,.34)';
+        gc.beginPath(); gc.moveTo(a[0], q[1]); gc.lineTo(b[0], q[1]); gc.stroke();
+      }
+      gc.strokeStyle = '#00ff88'; gc.lineWidth = 3; gc.strokeRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      gc.fillStyle = '#00ff88'; gc.font = 'bold 10px ui-monospace,monospace'; gc.textAlign = 'center';
+      gc.fillText(AW + ' x ' + AH + ' mm', (a[0] + b[0]) / 2, b[1] + 14); gc.textAlign = 'left';
     }
-    return null;
-  }
-
-  function lakePoint() {
-    const a = poseFresh() ? pose : (arena ? { x: arena.home.x, y: arena.home.y } : null);
-    const b = rover2Point();
-    if (!a || !b) return null;
-    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-  }
-
-  /* The pose the drawing uses: live odometry when it is arriving, otherwise
-   * the placement at HOME. Which one is in force is shown on the canvas. */
-  function currentPose() {
-    if (poseFresh()) return pose;
-    if (!arena) return { x: 0, y: 0, hdg: 90, live: false };
-    return { x: arena.home.x, y: arena.home.y, hdg: arena.home.heading_deg, live: false };
-  }
-
-  function quatYawDeg(q) {
-    if (!q) return 0;
-    // Planar: yaw straight out of the z/w terms.
-    return Math.atan2(2 * (q.w * q.z), 1 - 2 * (q.z * q.z)) * 180 / Math.PI;
-  }
-
-  function fromLaserScan(m) {
-    const out = [];
-    const rr = m.ranges || [], inten = m.intensities || [];
-    const a0 = m.angle_min, da = m.angle_increment;
-    for (let i = 0; i < rr.length; i++) {
-      const r = rr[i];
-      if (r === null || !isFinite(r)) continue;
-      if (r < m.range_min || r > m.range_max) continue;
-      let deg = (a0 + da * i) * 180 / Math.PI;
-      deg = ((deg % 360) + 360) % 360;
-      out.push([deg, Math.round(r * 1000), inten[i] || 0]);
+    gc.font = 'bold 10px ui-monospace,monospace';
+    // Rover 1's HOME, dim - the same spot the Map page draws, so the two pages line up by eye
+    const h1 = ((mapCfg && mapCfg.homes) || {}).rover1;
+    if (h1) { const p = mmToPix(h1.x, h1.y); ring(gc, p, 90, 'rgba(0,183,255,.35)', 1); gc.fillStyle = 'rgba(0,183,255,.45)';
+      gc.textAlign = 'center'; gc.fillText('R1 HOME', p[0], p[1] + Math.max(5, 90 * scale) + 12); gc.textAlign = 'left'; }
+    // Rover 2's HOME (its rover-sized box, dashed, like the old page - plus the Map page's ring)
+    const hm = homeR2(), bd = body(), hp = mmToPix(...C(hm.x, hm.y));
+    const pts = [[bd.front, bd.half], [bd.front, -bd.half], [-bd.back, -bd.half], [-bd.back, bd.half]]
+      .map(([x, y]) => { const [rx, ry] = rot(x, y, hm.h); return mmToPix(...C(rx + hm.x, ry + hm.y)); });
+    gc.setLineDash([6, 4]); gc.strokeStyle = '#00b7ff'; gc.lineWidth = 2; gc.beginPath();
+    pts.forEach(([x, y], i) => (i ? gc.lineTo(x, y) : gc.moveTo(x, y))); gc.closePath(); gc.stroke(); gc.setLineDash([]);
+    gc.fillStyle = '#00b7ff';
+    const hc2 = C(hm.x, hm.y);
+    gc.textAlign = 'center';                       // under its box: never on top of the bowl's label
+    gc.fillText('HOME (' + Math.round(hc2[0]) + ', ' + Math.round(hc2[1]) + ')', hp[0], hp[1] + bd.back * scale + 14);
+    gc.textAlign = 'left';
+    // zones Rover 2 drives to - amber ring + crosshair + carpet coordinates, the Map page's style
+    Object.keys(R2_ZONES).forEach((name) => {
+      const [zx, zy] = C(R2_ZONES[name].x, R2_ZONES[name].y), p = mmToPix(zx, zy);
+      ring(gc, p, (fixed && fixed.zone_r) || 85, '#ffbf00', 2);
+      gc.beginPath(); gc.moveTo(p[0] - 5, p[1]); gc.lineTo(p[0] + 5, p[1]); gc.moveTo(p[0], p[1] - 5); gc.lineTo(p[0], p[1] + 5); gc.stroke();
+      gc.fillStyle = '#ffbf00'; labelAt(gc, name + ' (' + Math.round(zx) + ', ' + Math.round(zy) + ')', p);
+    });
+    // the water bowl (approx.)
+    if (fixed && fixed.water) {
+      const [wx, wy] = C(fixed.water.x, fixed.water.y), p = mmToPix(wx, wy);
+      ring(gc, p, 95, '#7fd4ff', 2); gc.fillStyle = '#7fd4ff';
+      const bt = 'BOWL (' + Math.round(wx) + ', ' + Math.round(wy) + ')';   // on its LEFT: HOME + the parked rover are on its right
+      gc.fillText(bt, p[0] - 95 * scale - 6 - gc.measureText(bt).width, p[1] + 4);
     }
-    return out;
   }
-
-  async function wireRos(url) {
-    rosUrl = url;
-    onStatus = (ok, detail) => { if (!ok && !dead) { source = detail; paintSide(); } };
-    try {
-      const { ROSLIB, ros } = await connect(url, onStatus);
-      if (dead) { release(url, onStatus); return; }
-      unsubPose = subscribe(ROSLIB, ros, poseTopic, poseType, (m) => {
-        if (dead || !m.pose) return;
-        pose = { x: m.pose.position.x, y: m.pose.position.y,
-                 hdg: quatYawDeg(m.pose.orientation), live: true };
-        poseAt = Date.now();
+  function drawLive() {
+    dc.clearRect(0, 0, cd.width, cd.height);
+    const havePose = fresh(poseAt) && pose;
+    // LiDAR, in the same frame (on the landmarks = the position is true)
+    if (havePose && scan && fresh(scanAt)) {
+      dc.fillStyle = 'rgb(240,210,255)';
+      for (let i = 0; i < scan.ranges.length; i++) {
+        const r = scan.ranges[i];
+        if (r === null || !isFinite(r) || r < SCAN_FLOOR_M || r > scan.range_max) continue;
+        const ang = scan.angle_min + i * scan.angle_increment, mm = r * 1000;
+        const [wx, wy] = rot(mm * Math.cos(ang), mm * Math.sin(ang), pose.h);
+        const p = mmToPix(...C(pose.x + wx, pose.y + wy));
+        dc.fillRect(p[0] - 1.5, p[1] - 1.5, 3, 3);
+      }
+    }
+    // THE PLAN (current) - a band the rover's width, like the Map page; older plans thin and grey
+    const line = (pts, col, wdt, dash) => {
+      if (pts.length < 2) return;
+      dc.strokeStyle = col; dc.lineWidth = wdt; dc.setLineDash(dash || []); dc.lineJoin = 'round'; dc.lineCap = 'round';
+      dc.beginPath(); pts.forEach(([x, y], i) => { const p = mmToPix(...C(x, y)); i ? dc.lineTo(p[0], p[1]) : dc.moveTo(p[0], p[1]); });
+      dc.stroke(); dc.setLineDash([]);
+    };
+    route.plans.slice(0, -1).forEach((p) => line(p, 'rgba(255,255,255,.25)', 1.5, [4, 6]));
+    const cur = route.plans[route.plans.length - 1];
+    if (cur) {
+      line(cur, 'rgba(58,240,122,.16)', 2 * body().half * scale);
+      line(cur, '#3af07a', 2);
+      cur.slice(1).forEach(([x, y], i) => {
+        const p = mmToPix(...C(x, y)); dc.fillStyle = '#3af07a';
+        dc.beginPath(); dc.arc(p[0], p[1], 5, 0, 6.2832); dc.fill();
+        dc.font = 'bold 10px ui-monospace,monospace'; dc.fillText(String(i + 1), p[0] + 7, p[1] + 12);
       });
-      unsub = subscribe(ROSLIB, ros, stTopic, stType, (m) => {
-        if (dead) return;
-        const pts = fromLaserScan(m);
-        const now = Date.now();
-        rosAt = now; rosEverUp = true; source = 'ROS';
-        rosTimes.push(now);
-        while (rosTimes.length && now - rosTimes[0] > 3000) rosTimes.shift();
-        const hz = rosTimes.length > 1
-          ? (rosTimes.length - 1) / ((now - rosTimes[0]) / 1000) : 0;
-        last = { ok: true, points: pts, count: pts.length, hz, rpm: hz * 60,
-                 rays: (m.ranges || []).length, frames: null, crc_reject: null, age_s: 0 };
-        lastErr = null;
-        obstacles = detectObstacles(pts, currentPose());
-        // Replanning is cheap on a 21x25 grid but not free; twice a second is
-        // far faster than the rover can invalidate a route.
-        if (showPlan && Date.now() - lastPlanAt > 500) replan();
-        paintSide(); paintObstacles(); draw();
-      });
-    } catch (e) {
-      if (!dead) { source = 'roslib: ' + (e.message || e); paintSide(); }
     }
+    if (route.ret.length) line([pose ? [pose.x, pose.y] : route.ret[0], ...route.ret], '#7fd4ff', 2, [2, 6]);
+    route.legs.forEach(([x, y], i) => {
+      const p = mmToPix(...C(x, y)); dc.strokeStyle = '#d6f5c8'; dc.lineWidth = 1.5;
+      dc.beginPath(); dc.arc(p[0], p[1], 6, 0, 6.2832); dc.stroke();
+      dc.fillStyle = '#d6f5c8'; dc.font = 'bold 9px ui-monospace,monospace'; dc.fillText('W' + (i + 1), p[0] + 7, p[1] - 6);
+    });
+    // THE ROVER - its real footprint (front 200 / back 120 / half 130 around the scanner), nose mark
+    if (havePose) {
+      const bd = body(), p = mmToPix(...C(pose.x, pose.y));
+      const ok = status && status.fix && status.fix.ok;
+      dc.save(); dc.translate(p[0], p[1]); dc.rotate(-pose.h * Math.PI / 180);
+      dc.fillStyle = ok ? 'rgba(58,240,122,.30)' : 'rgba(255,191,0,.25)';
+      dc.strokeStyle = ok ? '#3af07a' : '#ffbf00'; dc.lineWidth = 2;
+      dc.beginPath(); dc.rect(-bd.back * scale, -bd.half * scale, (bd.front + bd.back) * scale, 2 * bd.half * scale); dc.fill(); dc.stroke();
+      dc.beginPath(); dc.moveTo(bd.front * scale, 0); dc.lineTo(bd.front * scale + Math.max(6, 70 * scale), 0);
+      dc.strokeStyle = ok ? '#00ff88' : '#ffbf00'; dc.lineWidth = 3; dc.stroke();
+      dc.restore();
+    }
+    absent.className = 'absent' + ((!havePose || !fresh(scanAt)) ? ' on' : '');
+    if (!havePose) absent.textContent = linkErr ? ('NO POSITION - ' + linkErr)
+      : linkState === 'connected' ? 'NO POSITION - connected to Rover 2, waiting for its pose (press ROBOT READY)'
+      : 'NO POSITION - connecting to Rover 2 (' + linkState + ')';
+    else if (!fresh(scanAt)) absent.textContent = 'LiDAR STALE - not drawn rather than frozen';
+  }
+  let pending = false;
+  function schedule() {
+    if (pending) return; pending = true;
+    setTimeout(() => { pending = false; if (!dead) drawLive(); }, 85);
   }
 
-  /* Scan returns that are neither a wall nor a known fixture, grouped.
-   * Positions inherit the ASSUMED pose - without localisation an obstacle's
-   * arena coordinate is only as good as the guess that the rover is at HOME.
-   * That is stated on the canvas; it is not a detail to bury. */
-  function detectObstacles(points, pose) {
-    if (!arena || !points || !points.length) return [];
-    const kept = [];
-    for (const [angDeg, distMm] of points) {
-      if (!distMm || distMm > maxRange) continue;
-      const a = (pose.hdg + angDeg) * Math.PI / 180;
-      const wx = pose.x + Math.cos(a) * distMm;
-      const wy = pose.y + Math.sin(a) * distMm;
-      // outside the arena entirely
-      if (wx < 0 || wx > arena.w || wy < 0 || wy > arena.h) continue;
-      // the walls themselves
-      if (wx < WALL_MARGIN_MM || wx > arena.w - WALL_MARGIN_MM ||
-          wy < WALL_MARGIN_MM || wy > arena.h - WALL_MARGIN_MM) continue;
-      // known fixtures: the zones, the lake and HOME are not obstacles
-      let fixture = false;
-      for (const m of markers) {
-        if (Math.hypot(wx - m.x, wy - m.y) < WAYPOINT_EXCLUDE_MM) { fixture = true; break; }
-      }
-      if (!fixture && Math.hypot(wx - arena.home.x, wy - arena.home.y) < WAYPOINT_EXCLUDE_MM) {
-        fixture = true;
-      }
-      if (fixture) continue;
-      kept.push([wx, wy]);
+  // ------------------------------------------------------------ camera + fusion overlay
+  const FCOL = { plant: '#3af07a', obstacle: '#ffbf00', person: '#ff4b70', water: '#7fd4ff', object: '#cbd5e1' };
+  function drawFused() {
+    const r = camImg.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    camOv.width = Math.round(r.width * dpr); camOv.height = Math.round(r.height * dpr);
+    const g = camOv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, r.width, r.height);
+    if (!fused || now() - fusedAt > 2500) return;
+    const sx = r.width / (fused.w || 640), sy = r.height / (fused.h || 480);
+    g.font = '700 11px system-ui'; g.textBaseline = 'top';
+    for (const o of fused.objects || []) {
+      const [x1, y1, x2, y2] = o.box, c = FCOL[o.kind] || '#fff';
+      g.strokeStyle = c; g.lineWidth = 2; g.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
+      const t = o.label + (o.range_mm ? ' ' + (o.range_mm / 1000).toFixed(2) + ' m' : '');
+      const tw = g.measureText(t).width + 8, tx = Math.min(Math.max(0, x1 * sx), r.width - tw), ty = Math.max(0, y1 * sy - 16);
+      g.fillStyle = 'rgba(5,8,14,.75)'; g.fillRect(tx, ty, tw, 16); g.fillStyle = c; g.fillText(t, tx + 4, ty + 2);
     }
-    // Greedy clustering against a running centroid - enough for a few objects
-    // on a 1 x 1.2 m floor, and cheap enough to run every frame.
-    const out = [];
-    for (const [x, y] of kept) {
-      let hit = null;
-      for (const c of out) {
-        if (Math.hypot(x - c.x, y - c.y) <= CLUSTER_RADIUS_MM) { hit = c; break; }
-      }
-      if (hit) {
-        hit.n++; hit.sx += x; hit.sy += y;
-        hit.x = hit.sx / hit.n; hit.y = hit.sy / hit.n;
-        hit.minx = Math.min(hit.minx, x); hit.maxx = Math.max(hit.maxx, x);
-        hit.miny = Math.min(hit.miny, y); hit.maxy = Math.max(hit.maxy, y);
-      } else if (out.length < MAX_CLUSTERS) {
-        out.push({ x, y, sx: x, sy: y, n: 1, minx: x, maxx: x, miny: y, maxy: y });
-      }
+  }
+  let camTimer = null, camOk = 0, camFails = 0;
+  function camNext(delay) {
+    clearTimeout(camTimer);
+    camTimer = setTimeout(() => { if (dead) return; if (document.hidden) { camNext(1000); return; } camImg.src = CAM_URL + '?t=' + now(); }, delay);
+  }
+  camImg.onload = () => { camOk = now(); camFails = 0; drawFused(); camNext(150); };
+  camImg.onerror = () => {
+    camFails += 1;
+    const off = camFails >= 3 && now() - camOk > 6000;
+    if (off) camLine.textContent = 'Camera offline - is Rover 2 on FPMS_Net? retrying...';
+    camNext(off ? 2000 : 400);
+  };
+  if (withCam) camNext(0);
+
+  // ------------------------------------------------------------ THINKING feed (plain English, the Map page's)
+  const said = {};
+  function think(cls, text, key, minGapS) {
+    const k = key || text, t = now();
+    const gap = (minGapS == null ? 30 : minGapS) * 1000;
+    // the same subject inside its gap is skipped even when a number moved a little (19 -> 20 cm)
+    if (said[k] && t - said[k].t < gap && (minGapS !== 0 || said[k].text === text)) return;
+    said[k] = { text, t };
+    const d = h('div', { class: cls }, [h('span', { class: 't', text: new Date().toLocaleTimeString([], { hour12: false }) }), text]);
+    feed.append(d); while (feed.childNodes.length > 80) feed.firstChild.remove();
+    feed.scrollTop = feed.scrollHeight;
+  }
+  function dirTxt(b) { const a = Math.abs(b); return a < 15 ? 'straight ahead' : (a > 150 ? 'behind me' : (b > 0 ? 'on my left' : 'on my right')); }
+  function nearestSeen() {
+    if (!scan || !fresh(scanAt)) return null;
+    let best = null;
+    for (let i = 0; i < scan.ranges.length; i++) {
+      const r = scan.ranges[i];
+      if (r === null || !isFinite(r) || r < SCAN_FLOOR_M) continue;
+      if (!best || r < best[0]) best = [r, (scan.angle_min + i * scan.angle_increment) * 180 / Math.PI];
     }
-    return out.filter((c) => c.n >= MIN_CLUSTER_PTS).map((c) => ({
-      x: c.x, y: c.y, n: c.n,
-      w: Math.max(40, c.maxx - c.minx), d: Math.max(40, c.maxy - c.miny),
+    return best;
+  }
+  function thinkTick() {
+    if (pose && fresh(poseAt)) {
+      const [cx, cy] = C(pose.x, pose.y), hm = homeR2(), dh = Math.hypot(pose.x - hm.x, pose.y - hm.y);
+      think('where', dh < 60 ? 'I\'m on HOME (' + Math.round(cx) + ', ' + Math.round(cy) + '), facing ' + Math.round(pose.h) + '°.'
+        : 'I\'m at (' + Math.round(cx) + ', ' + Math.round(cy) + '), ' + Math.round(dh) + ' mm from HOME, facing ' + Math.round(pose.h) + '°.', 'where', 20);
+    }
+    const n = nearestSeen();
+    if (n) think('see', 'The nearest thing my LiDAR sees is ' + Math.round(n[0] * 100) + ' cm away, ' + dirTxt(n[1]) + '.', 'near', 25);
+    if (fused && now() - fusedAt < 3000) {
+      const names = (fused.objects || []).filter((o) => o.kind !== 'object').map((o) => o.label + (o.range_mm ? ' ' + (o.range_mm / 1000).toFixed(1) + ' m' : ''));
+      if (names.length) think('see', 'My camera sees: ' + names.join(', ') + '.', 'cam', 40);
+    }
+    if (status && status.lidar_blocked) think('alert', 'Something is right in front of my LiDAR - ' + status.lidar_blocked, 'lblk', 30);
+    if (status && status.fix && status.fix.ok === false) think('alert', 'I can\'t match my LiDAR to the room right now (' + (status.fix.why || '?') + ').', 'nofix', 30);
+    if (water.sprays != null) think('water', 'Water: ' + water.sprays + ' of ' + water.per + ' sprays used'
+      + (water.sprays >= water.per ? ' - the tank is EMPTY, refill it and press TANK FULL.' : '.'), 'water', 120);
+  }
+
+  // ------------------------------------------------------------ ROS feed
+  async function start(url) {
+    rbUrl = url;
+    try { ({ ROSLIB, ros } = await connect(url, onStatus)); }
+    catch (e) { linkErr = 'rosbridge: ' + e.message; return; }
+    if (dead) { release(url, onStatus); return; }
+    unsubs.push(subscribe(ROSLIB, ros, '/fpms/pose/arena', 'geometry_msgs/msg/PoseStamped', (m) => {
+      const q = m.pose.orientation;
+      const yaw = Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)) * 180 / Math.PI;
+      pose = { x: m.pose.position.x * 1000, y: m.pose.position.y * 1000, h: yaw }; poseAt = now(); schedule();
+    }));
+    unsubs.push(subscribe(ROSLIB, ros, '/fpms/pose/status', 'std_msgs/msg/String', (m) => {
+      try { status = JSON.parse(m.data); } catch (e) { /* ignore */ }
+    }));
+    unsubs.push(subscribe(ROSLIB, ros, '/fpms/mission/batt_v', 'std_msgs/msg/Float32', (m) => {
+      if (m.data > 3) { batt = m.data; battAt = now(); }
+    }));
+    if (withCam) unsubs.push(subscribe(ROSLIB, ros, '/fpms/camera/fused', 'std_msgs/msg/String', (m) => {
+      try { fused = JSON.parse(m.data); fusedAt = now(); } catch (e) { /* ignore */ }
+    }));
+    // Rover 2's scan is /scan_lidar (Rover 1's is /scan_fixed); rosbridge drops the one that does not exist
+    unsubs.push(subscribe(ROSLIB, ros, '/scan_lidar', 'sensor_msgs/msg/LaserScan', (m) => { scan = m; scanAt = now(); schedule(); }));
+    unsubs.push(subscribe(ROSLIB, ros, '/scan_fixed', 'sensor_msgs/msg/LaserScan', (m) => { scan = m; scanAt = now(); schedule(); }));
+    unsubs.push(subscribe(ROSLIB, ros, '/fpms/camera/detections', 'std_msgs/msg/String', (m) => {
+      camAt = now();
+      try { const f = JSON.parse(m.data).frames; if (f !== camFrames) { camFrames = f; camFramesAt = now(); } } catch (e) { /* ignore */ }
     }));
   }
+  function onStatus(ok, detail) { linkState = ok ? 'connected' : (detail || 'connecting'); }
 
-  /* Plan to the midpoint of M1 and M2 - the lake, i.e. the refill point.
-   * Rebuilt from the CURRENT obstacles each time, because they move. */
-  function replan() {
-    if (!arena || !markers.length) { route = null; return; }
-    // Prefer the lake once it is derivable; fall back to the M1/M2 midpoint
-    // so there is still something to plan to while Rover 2 is off.
-    const lk = lakePoint();
-    let goal = lk;
-    if (!goal) {
-      const m1 = markers.find((m) => m.id === 'M1');
-      const m2 = markers.find((m) => m.id === 'M2');
-      if (!m1 || !m2) { route = null; return; }
-      goal = { x: (m1.x + m2.x) / 2, y: (m1.y + m2.y) / 2 };
+  const tick = setInterval(() => {                 // badge + status, 2 Hz
+    const t = now();
+    const ps = pose && t - poseAt < 2000;
+    const fx = status && status.fix;
+    const fixOk = fx && fx.ok && status.fix_age_s != null && status.fix_age_s < 3;
+    pPose.textContent = !ps ? 'position --' : fixOk ? 'position: LiDAR-matched' : 'position: wheels only';
+    pPose.className = 'tag ' + (!ps ? 'bad' : fixOk ? 'ok' : 'warn');
+    if (batt && t - battAt < 5000) {
+      const pct = Math.max(0, Math.min(100, Math.round((batt - 10.5) / 2.1 * 100)));
+      pBatt.textContent = 'battery ' + batt.toFixed(1) + ' V · ' + pct + '%';
+      pBatt.className = 'tag ' + (batt >= 11.4 ? 'ok' : batt >= 10.6 ? 'warn' : 'bad');
+    } else { pBatt.textContent = 'battery --'; pBatt.className = 'tag'; }
+    // HOME: the last HOME-mark check, as INFORMATION (operator 2026-11-21: flag only, it still runs)
+    const hc = status && status.home_check;
+    if (!hc) { pHome.textContent = 'HOME check --'; pHome.className = 'tag'; }
+    else if (hc.lm_fail || hc.forward_mm == null) { pHome.textContent = 'HOME check: landmarks not seen'; pHome.className = 'tag'; }
+    else {
+      const off = Math.round(Math.hypot(hc.forward_mm, hc.left_mm));
+      const age = status.home_check_age_s != null ? ' · ' + Math.round(status.home_check_age_s / 60) + ' min ago' : '';
+      pHome.textContent = (hc.on_mark ? 'HOME mark: on it' : 'HOME mark: ' + off + ' mm off') + ' (at last reset' + age + ')';
+      pHome.className = 'tag ' + (hc.on_mark ? 'ok' : 'warn');
+      pHome.title = hc.nudge || '';
     }
-    const grid = buildGrid(arena, showObs ? obstacles : [], markers, robotRadius);
-    route = plan(arena, grid, currentPose(), goal);
-    route.goal = goal;
-    lastPlanAt = Date.now();
-  }
+    const ss = scan && t - scanAt < 4000, blk = status && status.lidar_blocked;
+    pScan.textContent = blk ? 'LiDAR BLOCKED' : ss ? 'LiDAR ' + scan.ranges.length + ' beams' : 'LiDAR STALE';
+    pScan.className = 'tag ' + (ss && !blk ? 'ok' : 'bad'); pScan.title = blk || '';
+    const camFrozen = camAt && (t - camAt > 8000 || t - camFramesAt > 8000);
+    pCam.textContent = !camAt ? 'camera --' : camFrozen ? 'camera FROZEN' : 'camera live';
+    pCam.className = 'tag ' + (!camAt ? '' : camFrozen ? 'bad' : 'ok');
+    bCam.style.display = camFrozen ? '' : 'none';
+    camLine.textContent = !fused || t - fusedAt > 2500 ? (camOk && t - camOk < 4000 ? 'Camera live - LiDAR labels waiting...' : camLine.textContent)
+      : 'Sees: ' + ((fused.objects || []).map((o) => o.label + (o.range_mm ? ' ' + (o.range_mm / 1000).toFixed(2) + ' m' : '')).join(' · ') || 'nothing it knows');
+    if (ps) {
+      const [cx, cy] = C(pose.x, pose.y);
+      badge.textContent = 'ROVER 2  (' + Math.round(cx) + ', ' + Math.round(cy) + ')  ' + pose.h.toFixed(1) + '°'
+        + (batt && t - battAt < 5000 ? '  |  battery ' + Math.max(0, Math.min(100, Math.round((batt - 10.5) / 2.1 * 100))) + '% (' + batt.toFixed(1) + ' V)' : '')
+        + '\n' + (fixOk ? 'LiDAR-matched to the room' + (typeof status.score === 'number' ? ' (match ' + Math.round(status.score * 100) + '%)' : '')
+          : 'wheels only - ' + ((fx && fx.why) || 'no LiDAR match'))
+        + (status && status.fix_age_s != null ? '  ' + status.fix_age_s + ' s ago' : '');
+    } else badge.textContent = 'ROVER 2 - ' + (linkErr || ('rosbridge ' + (rbUrl || '?') + ': ' + linkState));
+    drawFused();
+  }, 500);
+  const thinkT = setInterval(thinkTick, 5000);
 
-  /* Rover 2 publishes its own arena pose on its own rosbridge. Reading it
-   * directly rather than proxying keeps Rover 1 working when Rover 2 is off -
-   * which it has been all session. */
-  async function wireRover2(r2) {
-    try {
-      r2Status = (ok) => { if (!ok && !dead) r2pose = null; };
-      const { ROSLIB, ros } = await connect(r2.rosbridge, r2Status);
-      if (dead) { release(r2.rosbridge, r2Status); return; }
-      unsubR2 = subscribe(ROSLIB, ros, r2.pose_topic, r2.pose_type, (m) => {
-        if (dead || !m.pose) return;
-        r2pose = { x: m.pose.position.x, y: m.pose.position.y,
-                   hdg: quatYawDeg(m.pose.orientation) };
-        r2At = Date.now();
-      });
-    } catch (e) {
-      // Rover 2 being off is a normal state, not an error worth shouting about.
-    }
-  }
-
-  // ---- drawing ---------------------------------------------------------
-  const ctx = cv.getContext('2d');
-  const cssVar = (n, f) => (getComputedStyle(document.documentElement)
-    .getPropertyValue(n) || '').trim() || f;
-
-  function sizeCanvas() {
-    const dpr = window.devicePixelRatio || 1;
-    const r = plot.getBoundingClientRect();
-    const w = Math.max(1, Math.round(r.width * dpr));
-    const hh = Math.max(1, Math.round(r.height * dpr));
-    if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
-  }
-
-  function draw() {
-    if (dead) return;
-    sizeCanvas();
-    const W = cv.width, H = cv.height;
-    ctx.clearRect(0, 0, W, H);
-    const line = cssVar('--line', '#2c2a52'), muted = cssVar('--muted', '#8d8cba');
-    const accent = cssVar('--accent', '#a97bff'), accent2 = cssVar('--accent2', '#62a8ff');
-    const warn = cssVar('--warn', '#ffcf5c'), ok = cssVar('--ok', '#4fe8b4');
-
-    if (!arena) {
-      ctx.fillStyle = muted; ctx.font = `${Math.round(W / 40)}px system-ui`;
-      ctx.fillText('waiting for arena geometry…', 16, 28);
-      return;
-    }
-
-    // The OUTER bounds are deliberately wider than the driveable arena - the
-    // zones sit outside it - so the view is fitted to those, not to the arena.
-    const ob = arena.obj_bounds;
-    const fw = ob.x_max - ob.x_min, fh = ob.y_max - ob.y_min;
-    const pad = Math.min(W, H) * 0.06;
-    const s = Math.min((W - pad * 2) / fw, (H - pad * 2) / fh);
-    const ox = (W - fw * s) / 2, oy = (H - fh * s) / 2;
-    // Arena y grows AWAY from home; screen y grows downward, so y is flipped.
-    // ONLY the y axis flips. Mirroring x as well would swap left and right -
-    // M2 would appear left of M1 - which is a different arena, not a different
-    // viewpoint. Standing at the other end changes which end is near you; it
-    // does not swap your hands.
-    const X = (mx) => ox + (mx - ob.x_min) * s;
-    const Y = (my) => flip ? oy + (my - ob.y_min) * s : oy + (ob.y_max - my) * s;
-    // Which arena corner lands top-left depends on the flip, so a rectangle
-    // must be built from BOTH mapped corners. Assuming Y(y_high) is the top
-    // silently drew the arena off the bottom of the canvas once the view was
-    // flipped - the box was there, just outside the viewport.
-    const rect = (x0, y0, x1, y1) => {
-      const sx0 = X(x0), sx1 = X(x1), sy0 = Y(y0), sy1 = Y(y1);
-      return [Math.min(sx0, sx1), Math.min(sy0, sy1),
-              Math.abs(sx1 - sx0), Math.abs(sy1 - sy0)];
-    };
-
-    // outer object bounds - faint
-    ctx.strokeStyle = line; ctx.lineWidth = Math.max(1, W / 900); ctx.setLineDash([6, 6]);
-    ctx.strokeRect(...rect(ob.x_min, ob.y_min, ob.x_max, ob.y_max));
-    ctx.setLineDash([]);
-
-    // the driveable arena
-    ctx.strokeStyle = muted; ctx.lineWidth = Math.max(1.4, W / 620);
-    ctx.strokeRect(...rect(0, 0, arena.w, arena.h));
-
-    // edge-keep inset: where the rover CENTRE may not go
-    const ek = arena.edge_keep;
-    ctx.strokeStyle = line; ctx.setLineDash([3, 5]);
-    ctx.strokeRect(...rect(ek, ek, arena.w - ek, arena.h - ek));
-    ctx.setLineDash([]);
-
-    // Real dimensions, stated on the drawing rather than only in a table.
-    {
-      const fsd = Math.max(9, Math.round(W / 80));
-      ctx.font = `${fsd}px ui-monospace, monospace`;
-      ctx.fillStyle = muted;
-      const wl = `${arena.w.toFixed(0)} mm`;
-      const wlw = ctx.measureText(wl).width;
-      ctx.fillText(wl, X(arena.w / 2) - wlw / 2, Y(flip ? arena.h : 0) + fsd * 1.6);
-      ctx.save();
-      ctx.translate(X(0) - fsd * 0.8, Y(arena.h / 2));
-      ctx.rotate(-Math.PI / 2);
-      const hl = `${arena.h.toFixed(0)} mm`;
-      ctx.fillText(hl, -ctx.measureText(hl).width / 2, 0);
-      ctx.restore();
-    }
-
-    // 500 mm grid, for scale
-    ctx.strokeStyle = line; ctx.globalAlpha = 0.5; ctx.lineWidth = 1;
-    for (let gx = 0; gx <= arena.w; gx += 500) {
-      ctx.beginPath(); ctx.moveTo(X(gx), Y(0)); ctx.lineTo(X(gx), Y(arena.h)); ctx.stroke();
-    }
-    for (let gy = 0; gy <= arena.h; gy += 500) {
-      ctx.beginPath(); ctx.moveTo(X(0), Y(gy)); ctx.lineTo(X(arena.w), Y(gy)); ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    // ---- the scan, from an ASSUMED pose ---------------------------------
-    const home = arena.home;
-    const p = currentPose();
-    if (showScan && last && last.points && last.points.length) {
-      const stale = rosEverUp && !rosFresh();
-      ctx.globalAlpha = stale ? 0.18 : 0.85;
-      ctx.fillStyle = accent;
-      const dot = Math.max(1.2, W / 560);
-      for (const [angDeg, distMm, inten] of last.points) {
-        if (!distMm || distMm > maxRange) continue;
-        // scan angle is CCW from the rover's forward axis; add the heading.
-        const a = (p.hdg + angDeg) * Math.PI / 180;
-        const px = p.x + Math.cos(a) * distMm;
-        const py = p.y + Math.sin(a) * distMm;
-        // Only what is INSIDE the arena. Returns beyond it are the room the
-        // arena stands in - real, but not part of this map, and drawing them
-        // makes the arena look like it has walls where it does not.
-        if (px < 0 || px > arena.w || py < 0 || py > arena.h) continue;
-        ctx.globalAlpha = (stale ? 0.18 : 0.35 + 0.6 * Math.min(1, (inten || 0) / 200));
-        ctx.beginPath(); ctx.arc(X(px), Y(py), dot, 0, Math.PI * 2); ctx.fill();
-      }
-      ctx.globalAlpha = 1;
-    }
-
-    // ---- rover at the assumed pose --------------------------------------
-    if (body) {
-      const a = p.hdg * Math.PI / 180;
-      const ca = Math.cos(a), sa = Math.sin(a);
-      const corners = [[body.front, body.left], [body.front, body.right],
-                       [body.back, body.right], [body.back, body.left]];
-      ctx.strokeStyle = accent2; ctx.lineWidth = Math.max(1.4, W / 620);
-      ctx.beginPath();
-      corners.forEach(([fx, fy], i) => {
-        const px = p.x + fx * ca - fy * sa, py = p.y + fx * sa + fy * ca;
-        i ? ctx.lineTo(X(px), Y(py)) : ctx.moveTo(X(px), Y(py));
-      });
-      ctx.closePath(); ctx.stroke();
-    }
-    ctx.fillStyle = accent2;
-    ctx.beginPath(); ctx.arc(X(p.x), Y(p.y), Math.max(3, W / 260), 0, Math.PI * 2); ctx.fill();
-    {
-      const fs1 = Math.max(10, Math.round(W / 62));
-      ctx.font = `600 ${fs1}px ui-monospace, monospace`;
-      const lbl = p.live ? 'ROVER 1' : 'ROVER 1 ?';
-      const w1 = ctx.measureText(lbl).width;
-      ctx.fillStyle = accent2;
-      ctx.fillText(lbl, X(p.x) - w1 / 2, Y(p.y) + Math.max(16, W / 42));
-    }
-    // heading tick, so which way it faces is unambiguous
-    {
-      const a2 = p.hdg * Math.PI / 180, L = Math.max(10, W / 34);
-      ctx.strokeStyle = accent2; ctx.lineWidth = Math.max(1.6, W / 520);
-      ctx.beginPath(); ctx.moveTo(X(p.x), Y(p.y));
-      ctx.lineTo(X(p.x + Math.cos(a2) * L / s), Y(p.y + Math.sin(a2) * L / s));
-      ctx.stroke();
-    }
-
-    // ---- detected obstacles ---------------------------------------------
-    if (showObs && obstacles.length) {
-      const bad = cssVar('--bad', '#ff5c8a');
-      ctx.font = `600 ${Math.max(9, Math.round(W / 78))}px ui-monospace, monospace`;
-      for (const o of obstacles) {
-        const bw = o.w * s, bd = o.d * s;
-        ctx.strokeStyle = bad; ctx.lineWidth = Math.max(1.3, W / 780);
-        ctx.setLineDash([4, 3]);
-        ctx.strokeRect(X(o.x) - bw / 2, Y(o.y) - bd / 2, bw, bd);
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 0.14; ctx.fillStyle = bad;
-        ctx.fillRect(X(o.x) - bw / 2, Y(o.y) - bd / 2, bw, bd);
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    // ---- Rover 2, and the lake derived from both rovers -------------------
-    if (showMarkers) {
-      const fs2 = Math.max(10, Math.round(W / 62));
-      ctx.font = `600 ${fs2}px ui-monospace, monospace`;
-      const r2 = rover2Point();
-      if (r2) {
-        const c2 = cssVar('--warn', '#ffcf5c');
-        ctx.strokeStyle = c2; ctx.lineWidth = Math.max(1.5, W / 620);
-        const rr = Math.max(5, W / 150);
-        // Dashed while it is only a station, solid once it reports for itself.
-        ctx.setLineDash(r2.live ? [] : [4, 4]);
-        ctx.beginPath(); ctx.arc(X(r2.x), Y(r2.y), rr, 0, Math.PI * 2); ctx.stroke();
-        ctx.setLineDash([]);
-        const a2 = r2.hdg * Math.PI / 180, L2 = Math.max(9, W / 40);
-        ctx.beginPath(); ctx.moveTo(X(r2.x), Y(r2.y));
-        ctx.lineTo(X(r2.x + Math.cos(a2) * L2 / s), Y(r2.y + Math.sin(a2) * L2 / s));
-        ctx.stroke();
-        ctx.fillStyle = c2;
-        const lbl2 = r2.live ? 'ROVER 2' : 'ROVER 2 ?';
-        const lw2 = ctx.measureText(lbl2).width;
-        ctx.fillText(lbl2, X(r2.x) - lw2 / 2, Y(r2.y) - rr - 5);
-      }
-      const lk = lakePoint();
-      if (lk) {
-        const cl = cssVar('--accent2', '#62a8ff');
-        const lr = 80 * s;
-        ctx.strokeStyle = cl; ctx.lineWidth = Math.max(1.4, W / 700);
-        ctx.beginPath(); ctx.arc(X(lk.x), Y(lk.y), lr, 0, Math.PI * 2); ctx.stroke();
-        ctx.globalAlpha = 0.18; ctx.fillStyle = cl; ctx.fill(); ctx.globalAlpha = 1;
-        ctx.fillStyle = cl;
-        const lwl = ctx.measureText('LAKE').width;
-        ctx.fillText('LAKE', X(lk.x) - lwl / 2, Y(lk.y) - lr - 5);
-      }
-    }
-
-    // ---- planned route ---------------------------------------------------
-    if (showPlan && route && route.path && route.path.length > 1) {
-      ctx.strokeStyle = cssVar('--accent2', '#62a8ff');
-      ctx.lineWidth = Math.max(2, W / 380);
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      route.path.forEach((pt, i) => {
-        i ? ctx.lineTo(X(pt.x), Y(pt.y)) : ctx.moveTo(X(pt.x), Y(pt.y));
-      });
-      ctx.stroke();
-      // waypoints
-      ctx.fillStyle = cssVar('--accent2', '#62a8ff');
-      for (const pt of route.path) {
-        ctx.beginPath(); ctx.arc(X(pt.x), Y(pt.y), Math.max(2, W / 420), 0, Math.PI * 2); ctx.fill();
-      }
-      // If the route had to start away from the rover, show that gap. An
-      // unbroken line from the rover would claim a route it does not have.
-      if (route.movedStartMm > GRID_RES) {
-        const p0 = route.path[0];
-        ctx.setLineDash([3, 4]);
-        ctx.strokeStyle = cssVar('--bad', '#ff5c8a');
-        ctx.lineWidth = Math.max(1.4, W / 620);
-        ctx.beginPath();
-        ctx.moveTo(X(p.x), Y(p.y)); ctx.lineTo(X(p0.x), Y(p0.y));
-        ctx.stroke(); ctx.setLineDash([]);
-      }
-
-      // The last leg is the part the rover CANNOT drive - the goal is outside
-      // the arena. Dashed, so it is obviously not a driveable segment.
-      if (route.standoffMm > GRID_RES && route.goal) {
-        const endp = route.path[route.path.length - 1];
-        ctx.setLineDash([5, 5]);
-        ctx.strokeStyle = cssVar('--warn', '#ffcf5c');
-        ctx.lineWidth = Math.max(1.4, W / 620);
-        ctx.beginPath();
-        ctx.moveTo(X(endp.x), Y(endp.y));
-        ctx.lineTo(X(route.goal.x), Y(route.goal.y));
-        ctx.stroke(); ctx.setLineDash([]);
-      }
-    }
-
-    // ---- markers ---------------------------------------------------------
-    if (showMarkers) {
-      const fs = Math.max(10, Math.round(W / 62));
-      ctx.font = `600 ${fs}px ui-monospace, monospace`;
-      for (const m of markers) {
-        const px = X(m.x), py = Y(m.y);
-        const col = m.kind === 'water' ? accent2 : (m.measured ? ok : warn);
-        // A marker may carry its own radius - the lake does, because it sits
-        // 215 mm from M1 and M2 and anything wider than 84 mm overlaps them.
-        const radMm = m.radius || (m.kind === 'zone' ? arena.zone_radius : 90);
-        const rad = radMm * s;
-        ctx.strokeStyle = col; ctx.lineWidth = Math.max(1.4, W / 700);
-        // Unmeasured markers are DASHED. A placeholder must not look like a
-        // surveyed point on a map someone will drive from.
-        ctx.setLineDash(m.measured ? [] : [5, 4]);
-        ctx.beginPath(); ctx.arc(px, py, rad, 0, Math.PI * 2); ctx.stroke();
-        if (m.kind === 'water') {           // the lake reads as a body, not a target
-          ctx.globalAlpha = 0.18; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
-        }
-        ctx.setLineDash([]);
-        ctx.beginPath(); ctx.moveTo(px - rad * 0.35, py); ctx.lineTo(px + rad * 0.35, py);
-        ctx.moveTo(px, py - rad * 0.35); ctx.lineTo(px, py + rad * 0.35); ctx.stroke();
-        ctx.fillStyle = col;
-        const label = m.id + (m.measured ? '' : ' ?');
-        // Centred ABOVE the marker. To the right, a label sits between two
-        // circles and reads as belonging to the wrong one - which it did:
-        // "M1" appeared to label the lake.
-        const lw = ctx.measureText(label).width;
-        ctx.fillText(label, px - lw / 2, py - rad - Math.max(4, fs * 0.35));
-      }
-      // HOME is Rover 2's start. When Rover 2 is drawn at that same point the
-      // two labels sit on top of each other, so only one is shown - they are
-      // the same place, not two features.
-      const r2p = rover2Point();
-      const homeIsR2 = r2p && Math.hypot(r2p.x - home.x, r2p.y - home.y) < 60;
-      if (!homeIsR2) {
-      ctx.strokeStyle = ok; ctx.lineWidth = Math.max(1.4, W / 700);
-      const hr = Math.max(6, W / 130);
-      ctx.beginPath(); ctx.rect(X(home.x) - hr, Y(home.y) - hr, hr * 2, hr * 2); ctx.stroke();
-      const hlw = ctx.measureText('HOME').width;
-      ctx.fillStyle = ok;
-      ctx.fillText('HOME', X(home.x) - hlw / 2, Y(home.y) - hr - Math.max(4, fs * 0.35));
-      }
-    }
-
-    // stale banner
-    if (rosEverUp && !rosFresh()) {
-      const age = ((Date.now() - rosAt) / 1000).toFixed(1);
-      const fs2 = Math.max(13, Math.round(W / 28));
-      ctx.font = `600 ${fs2}px system-ui, sans-serif`;
-      const msg = `FEED STOPPED  ${age}s`;
-      const tw = ctx.measureText(msg).width;
-      ctx.fillStyle = 'rgba(0,0,0,.7)';
-      ctx.fillRect(W / 2 - tw / 2 - 12, H / 2 - fs2, tw + 24, fs2 + 14);
-      ctx.fillStyle = '#ff5c8a'; ctx.fillText(msg, W / 2 - tw / 2, H / 2 + 4);
-    }
-  }
-
-  // ---- HTTP fallback ---------------------------------------------------
-  async function tick() {
-    if (dead || !scanUrl || rosFresh()) return;
-    if (rosEverUp) return;
-    if (Date.now() - mountedAt < 8000) return;
-    try {
-      const ac = new AbortController(); inflight = ac;
-      const to = setTimeout(() => ac.abort(), 1500);
-      const r = await fetch(scanUrl, { cache: 'no-store', signal: ac.signal });
-      clearTimeout(to); inflight = null;
-      if (!r.ok) { lastErr = 'HTTP ' + r.status; last = null; }
-      else { last = await r.json(); lastErr = null; }
-    } catch (e) {
-      if (!dead) { lastErr = e.name === 'AbortError' ? 'timeout' : (e.message || String(e)); last = null; }
-      inflight = null;
-    }
-    if (!dead) { paintSide(); draw(); }
-  }
-
-  function paintSide() {
-    const s = last, okk = !!(s && s.ok), fresh = rosFresh();
-    if (rosEverUp && !fresh) {
-      overlay.className = 'stat bad';
-      overlay.textContent = `FEED STOPPED — ${((Date.now() - rosAt) / 1000).toFixed(1)}s ago`;
-    } else {
-      overlay.className = 'stat ' + (okk ? 'ok' : 'bad');
-      overlay.textContent = okk
-        ? `${fresh ? 'ROS' : 'HTTP'}   ${s.count} pts` + (s.hz ? `   ${s.hz.toFixed(2)} Hz` : '')
-        : ('no scan — ' + (lastErr || 'unknown'));
-    }
-    kvEl.replaceChildren();
-    for (const [k, v] of [
-      ['status', (rosEverUp && !fresh) ? 'FEED STOPPED' : (okk ? 'spinning' : 'no data')],
-      ['source', fresh ? 'ROS 2 (rosbridge)' : (okk ? 'HTTP bridge' : DASH)],
-      ['rays', okk && s.rays ? fmt(s.rays) : DASH],
-      ['returns', okk ? fmt(s.count) : DASH],
-      ['rate', okk ? fmt(s.hz, ' Hz', 2) : DASH],
-      ['rpm', okk ? fmt(s.rpm, '', 0) : DASH],
-      ['obstacles', showObs ? String(obstacles.length) : 'hidden'],
-      ['pose', poseFresh() ? 'live (odometry)' : 'assumed (HOME)'],
-      ['position', poseFresh() ? `${pose.x.toFixed(0)}, ${pose.y.toFixed(0)} mm` : DASH],
-      ['heading', poseFresh() ? `${pose.hdg.toFixed(0)}°` : DASH],
-      ['route', !route ? DASH : (route.status === 'ok'
-        ? `${route.path.length} legs, ${routeLenMm(route).toFixed(0)} mm` : route.status)],
-      ['standoff', route && route.status === 'ok'
-        ? `${route.standoffMm.toFixed(0)} mm from goal` : DASH],
-      ['arena', arena ? `${arena.w.toFixed(0)} × ${arena.h.toFixed(0)} mm` : DASH],
-      ['clearance', `${robotRadius} + ${ROUTE_CLEARANCE} mm (unmeasured)`],
-      ['rover 2', r2Fresh() ? `${r2pose.x.toFixed(0)}, ${r2pose.y.toFixed(0)} mm (live)`
-        : (rover2 && rover2.station
-          ? `${rover2.station.x}, ${rover2.station.y} mm (station)` : 'unknown')],
-      ['lake', lakePoint()
-        ? `${lakePoint().x.toFixed(0)}, ${lakePoint().y.toFixed(0)} mm (derived)`
-        : 'needs both rover positions'],
-      ['goal', lakePoint() ? 'lake' : 'M1/M2 midpoint (fallback)'],
-      ['start moved', route && route.movedStartMm > 1
-        ? `${route.movedStartMm.toFixed(0)} mm — rover is inside inflation` : 'no'],
-    ]) kvEl.append(h('dt', { text: k }), h('dd', { text: v }));
-  }
-
-  function wireMission(st) {
-    if (missionRow.dataset.filled) return;
-    missionRow.dataset.filled = '1';
-    const acts = st.mission_actions || [];
-    for (const a of acts) {
-      // shutdown halts a rover. It gets a confirm; the rest do not.
-      const destructive = (a === 'shutdown');
-      const b = h('button', { class: 'rbtn', type: 'button',
-                              text: a === 'shutdown' ? 'Shutdown R2' : a });
-      if (destructive) b.style.borderColor = 'var(--bad)';
-      b.addEventListener('click', async () => {
-        if (!api.call) return;
-        if (destructive && !window.confirm(
-            'Shut down ROVER 2 (192.168.137.18)? It will need a physical power '
-            + 'cycle to come back.')) return;
-        b.disabled = true;
-        const was = b.textContent;
-        b.textContent = '…';
-        try { await api.call(st.mission_panel || 'mission', a, {}); }
-        catch (e) { b.textContent = 'failed'; setTimeout(() => { b.textContent = was; }, 2000); }
-        finally { b.disabled = false; if (b.textContent === '…') b.textContent = was; }
-      });
-      missionRow.append(b);
-    }
-    if (st.mission_target) {
-      missionRow.append(h('span', { class: 'small muted', text: '→ ' + st.mission_target }));
-    }
-  }
-
-  function routeLenMm(r) {
-    let d = 0;
-    for (let i = 1; i < r.path.length; i++) {
-      d += Math.hypot(r.path[i].x - r.path[i - 1].x, r.path[i].y - r.path[i - 1].y);
-    }
-    return d;
-  }
-
-  function paintObstacles() {
-    obsEl.replaceChildren();
-    if (!obstacles.length) {
-      obsEl.append(h('dt', { text: '—' }), h('dd', { text: 'none detected' }));
-      return;
-    }
-    obstacles.slice(0, 8).forEach((o, i) => {
-      obsEl.append(h('dt', { text: '#' + (i + 1) }),
-                   h('dd', { text: `${o.x.toFixed(0)}, ${o.y.toFixed(0)} mm  `
-                     + `(${o.w.toFixed(0)}x${o.d.toFixed(0)}, ${o.n} pts)` }));
-    });
-  }
-
-  function paintMarkers() {
-    mkEl.replaceChildren();
-    for (const m of markers) {
-      mkEl.append(h('dt', { text: m.id + (m.measured ? '' : ' ?') }),
-                  h('dd', { text: `${m.x.toFixed(0)}, ${m.y.toFixed(0)} mm`
-                    + (m.measured ? '' : '  (placeholder)')
-                    // The mission stack still drives to its own number.
-                    + (m.stack_x != null && m.stack_x !== m.x
-                      ? `  ⚠ stack says ${m.stack_x}` : '') }));
-    }
-    if (arena) {
-      mkEl.append(h('dt', { text: 'HOME' }),
-                  h('dd', { text: `${arena.home.x.toFixed(0)}, ${arena.home.y.toFixed(0)} mm` }));
-    }
-  }
-
+  // ------------------------------------------------------------ panel state from Cortex
   function update(full) {
-    const st = ((full || {}).panels || {})[PANEL];
-    if (!st) return;
-    if (st.scan_url && st.scan_url !== scanUrl) { scanUrl = st.scan_url; tick(); }
-    if (st.scan_topic) stTopic = st.scan_topic;
-    if (st.scan_type) stType = st.scan_type;
-    if (st.pose_topic) poseTopic = st.pose_topic;
-    if (st.pose_type) poseType = st.pose_type;
-    if (st.arena && !arena) { arena = st.arena; draw(); }
-    if (st.markers && !markers.length) { markers = st.markers; paintMarkers(); draw(); }
-    if (st.body_mm && !body) { body = st.body_mm; draw(); }
-    if (!rosWired && st.rosbridge) { rosWired = true; wireRos(st.rosbridge); }
-    if (st.rover2 && !rover2) { rover2 = st.rover2; }
-    if (st.mission_actions) wireMission(st);
-    if (rover2 && !r2Wired && rover2.rosbridge) { r2Wired = true; wireRover2(rover2); }
-
-    const cp = currentPose();
-    warnBox.textContent = cp.live
-      ? `pose LIVE (odometry)  ${cp.x.toFixed(0)}, ${cp.y.toFixed(0)} mm  ${cp.hdg.toFixed(0)}°`
-      : 'pose ASSUMED = HOME (odometry not arriving)';
-    warnBox.style.color = cp.live ? '' : 'var(--warn)';
-    warnBox.style.whiteSpace = 'pre';
-
-    if (!info.dataset.filled && st.lidar) {
-      info.dataset.filled = '1';
-      info.replaceChildren(h('div', { class: 'small', text:
-        `${st.lidar.model} on the ${st.lidar.port}, scans fetched straight from `
-        + `the rover over rosbridge. M1, M2 and M3 are fixed: M1 and M2 are the `
-        + `mission stack's own constants carried through verbatim, M3 is 300 mm `
-        + `left of M1. The lake is NOT stored - it is derived as the midpoint of `
-        + `the two rovers, so it appears only once both positions are known. `
-        + `Obstacles are detected from the scan, not configured, because they `
-        + `move between runs. The route is grid A* replanned twice a second; `
-        + `an orange dashed leg is a standoff the rover cannot drive, and a red `
-        + `dashed one means the route had to start away from the rover because `
-        + `it is inside inflation.` }));
+    const P = (full || {}).panels || {};
+    const st = P[PANEL];
+    const newMap = P.map ? { site: P.map.site, homes: P.map.homes, markers: P.map.markers, arena: P.map.arena } : mapCfg;
+    const relayout = JSON.stringify(newMap) !== JSON.stringify(mapCfg);
+    mapCfg = newMap;
+    if (st) {
+      if (!fixed && st.fixed) {
+        fixed = st.fixed;
+        if (fixed.arena && typeof fixed.arena.x0 === 'number') OFF = [-fixed.arena.x0, -fixed.arena.y0];
+        layout();
+      }
+      if (!rbUrl && st.rosbridge) start(st.rosbridge);
+      const hs = st.handshake || {};
+      const hsOk = hs.state === 'CONNECTED' && !hs.stale;
+      const hsBlip = hs.state === 'LOST' && !hs.stale && (hs.state_age_s == null || hs.state_age_s < 10);
+      pHs.textContent = hsOk ? 'link ' + (hs.rtt_ms != null ? hs.rtt_ms + ' ms' : 'OK') : hsBlip ? 'link reconnecting...' : 'link ' + ((hs.state || 'off').toLowerCase());
+      pHs.className = 'tag ' + (hsOk ? 'ok' : hsBlip ? 'warn' : 'bad');
+      const rd = st.ready || {};
+      if (rd.running) { bReady.textContent = 'READY: checking...'; bReady.disabled = true; }
+      else {
+        bReady.disabled = false;
+        const res = rd.result;
+        bReady.textContent = !res ? 'ROBOT READY' : res.ready ? 'READY ✓' : 'READY ✗';
+        if (res && rd.t && now() / 1000 - rd.t < 60)
+          say_([...(res.did || []), ...(res.warn || []).map((w) => '⚠ ' + w)].join(' · ') || 'ready', !res.ready);
+      }
+    }
+    if (relayout && fixed) layout();
+    const M = P.mission || {};
+    // WATER: the spray count, nothing else
+    const a = M.auto_refill || {};
+    if (typeof a.sprays === 'number') {
+      water = { sprays: a.sprays, per: a.per_tank || 3, auto: a.enabled };
+      const left = Math.max(0, water.per - water.sprays);
+      waterBig.textContent = water.sprays + ' of ' + water.per + ' sprays used';
+      waterBig.style.color = left === 0 ? '#ff4b70' : left === 1 ? '#ffbf00' : '#e8f7ff';
+      waterLine.textContent = (left === 0 ? 'Tank EMPTY - refill it, then press TANK FULL. ' : left + ' spray' + (left === 1 ? '' : 's') + ' left. ')
+        + 'Auto-refill ' + (a.enabled ? 'ON' : 'OFF') + '. No level sensor - the count is the gauge.';
+    }
+    const pf = M.preflight;
+    if (pf) {
+      if (pf.running) { bPre.textContent = 'PRE-FLIGHT: checking...'; bPre.disabled = true; }
+      else {
+        bPre.disabled = false;
+        const r = pf.result;
+        bPre.textContent = !r ? 'PRE-FLIGHT' : r.verdict === 'READY' ? 'PRE-FLIGHT ✓' : 'PRE-FLIGHT ✗';
+        if (r) {
+          const bad = (r.results || []).filter((x) => x.level !== 'PASS');
+          preBox.replaceChildren(...(bad.length ? bad : [{ level: 'PASS', check: 'all', detail: (r.results || []).length + ' checks passed', fix: '' }])
+            .map((x) => h('div', { style: 'color:' + (x.level === 'FAIL' ? '#ff4b70' : x.level === 'WARN' ? '#ffbf00' : '#3af07a'),
+              text: x.level + ' ' + x.check + ': ' + x.detail + (x.fix ? '  → ' + x.fix : '') })));
+        }
+      }
+    }
+    const sd = M.sensor_dispatch;
+    if (sd) {
+      sensorsOn = !!sd.enabled;
+      bAuto.textContent = 'SENSORS: ' + (sd.enabled ? 'ON' : 'OFF'); bAuto.className = sd.enabled ? 'on' : '';
+      autoWhy.textContent = sd.status + ((sd.events || []).length ? '  ·  last: ' + sd.events[sd.events.length - 1] : '');
+    }
+    const ms = M.mission || {};
+    running = !!ms.running;
+    if (running) startErr = null;
+    prob.show(problemFrom(ms, startErr));
+    for (const b of [bM1, bM2, bFirewall, bRefill, bSpray, bFill, bArmSend, ...armPresets]) b.disabled = running;
+    bStop.disabled = !running;
+    pRun.textContent = running ? ('running: ' + (ms.label || ms.mode) + ' ' + (ms.elapsed || 0).toFixed(0) + ' s') : 'idle';
+    pRun.className = 'tag ' + (running ? 'warn' : '');
+    const lines = ms.lines || [];
+    const newest = lines.length ? lines[lines.length - 1].n : -1;
+    if (newest !== routeSeq) { routeSeq = newest; parseRoute(lines); schedule(); }
+    if (newest !== lastSeq) {
+      // the rover's own voice (ROVER> / PROBLEM> lines) goes into the THINKING feed once each
+      for (const l of lines) {
+        if (l.n <= lastSeq) continue;
+        const s = String(l.s);
+        if (s.startsWith('ROVER> ')) think('do', s.slice(7), 'r' + l.n, 0);
+        else if (s.startsWith('PROBLEM> ')) think('alert', s.slice(9).replace(' || FIX> ', ' - '), 'p' + l.n, 0);
+        else if (/^=== (finished OK|exit|TIMED OUT|STOPPED)/.test(s)) think('mind', 'Mission ' + s.slice(4) + '.', 'e' + l.n, 0);
+      }
+      lastSeq = newest;
     }
   }
 
-  timer = setInterval(() => {
-    if (dead) return;
-    const fresh = rosFresh();
-    if (wasFresh !== fresh) { wasFresh = fresh; paintSide(); draw(); }
-    else if (!fresh && rosEverUp) draw();
-    tick();
-  }, FETCH_MS);
-  const onResize = () => draw();
-  window.addEventListener('resize', onResize);
-  if (api && api.state) update(api.state);
-  paintSide(); draw();
+  // Waypoints from the mission log (R2 frame; drawn through C())
+  function parseRoute(lines) {
+    const Pt = (m) => [Number(m[1]), Number(m[2])];
+    const hm = [homeR2().x, homeR2().y];
+    const r = { plans: [], legs: [], ret: [] };
+    let cur = null;
+    for (const l of lines) {
+      const s = String(l.s); let m;
+      if ((m = s.match(/RE-PLAN \d+ of \d+, from \((-?\d+), (-?\d+)\)/))) { cur = [Pt(m)]; r.plans.push(cur); continue; }
+      if ((m = s.match(/MOVE 1 +\d+ mm +to \w+ \((-?\d+), (-?\d+)\)/))) {
+        if (!(cur && cur.length === 1)) { cur = [hm]; r.plans.push(cur); }
+        cur.push(Pt(m)); continue;
+      }
+      if ((m = s.match(/MOVE 2 +\d+ mm +to \w+ \((-?\d+), (-?\d+)\)/)) && cur) { cur.push(Pt(m)); continue; }
+      if ((m = s.match(/leg \d+:? .*from \((-?\d+), (-?\d+)\)/))) { r.legs.push(Pt(m)); continue; }
+      if ((m = s.match(/(?:RETRACE to [\w ]+|rear toward|TO [\w ]+) \((-?\d+), (-?\d+)\)/))) {
+        const q = Pt(m); if (!r.ret.some(([x, y]) => x === q[0] && y === q[1])) r.ret.push(q); }
+    }
+    const seen = new Set();
+    r.plans = r.plans.filter((p) => { const k = JSON.stringify(p); if (seen.has(k)) return false; seen.add(k); return p.length > 1; });
+    route = r;
+  }
 
+  const ro = new ResizeObserver(() => { if (fixed) layout(); }); ro.observe(box);
+  think('mind', 'Rover 2 page open - everything here is in carpet mm, the same numbers as the Map page.', 'open', 0);
+  if (api && api.state) update(api.state);
   return {
     update,
     destroy() {
-      dead = true;
-      clearInterval(timer);
-      window.removeEventListener('resize', onResize);
-      try { if (inflight) inflight.abort(); } catch (e) { /* settled */ }
-      inflight = null;
-      if (unsub) { unsub(); unsub = null; }
-      if (unsubPose) { unsubPose(); unsubPose = null; }
-      if (unsubR2) { unsubR2(); unsubR2 = null; }
-      if (rover2 && rover2.rosbridge) { release(rover2.rosbridge, r2Status); }
-      if (rosUrl) { release(rosUrl, onStatus); rosUrl = null; }
+      dead = true; clearInterval(tick); clearInterval(thinkT); clearTimeout(camTimer); ro.disconnect();
+      for (const u of unsubs) { try { u(); } catch (e) { /* gone */ } }
+      if (rbUrl) release(rbUrl, onStatus);
     },
   };
 }

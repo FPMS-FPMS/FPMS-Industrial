@@ -92,6 +92,30 @@ TURN_MAX_BURSTS_CLOSE = 24  # ...UNLESS the proximity guard is deliberately
                           # stops a genuinely stuck turn, not the budget -
                           # `dead` already ends it after two bursts that
                           # deliver nothing.
+# 2026-10-26 12:43, M2 TURN 1: "out of burst budget after 11, still +2.6 deg
+# short" at 11.0 V. Every burst of that day, measured: duty 50 delivered 11-25
+# deg/s, duty 42 only 2-5 - a 5-10x gap where TURN_RATE_DPS says 2.2x - and the
+# ONE global speed factor (learned on the duty-50 bursts) sized every duty-42
+# burst for ~12 deg/s. Each delivered ~2 deg; the last 15 deg ate the budget.
+# Elsewhere the same 0.14 s duty-42 burst gave 4-5 deg and hunted +-2.4 for nine
+# bursts (11:27). So:
+TURN_RATE_KEEP = 3        # each duty's OWN measured rate (median of its last 3
+                          # bursts in this mission) sizes its bursts; the global
+                          # factor x calibration is only the bootstrap.
+TURN_WEAK_RATIO = 0.35    # duty 42 measured below this fraction of duty 50 is
+                          # STALLING (12:43: 0.13, 11:25: 0.19) - use duty 50
+TURN_WEAK_ABOVE_DEG = 8.0 # ...while more than this is left (duty 50's smallest
+                          # burst still swings ~6 deg: 0.30 s gave 5.8-6.6);
+                          # below it, duty 42 sized on its OWN measured rate
+                          # finishes the turn.
+TURN_ACCEPT_DEG = 3.0     # DONE inside this, said loudly, when (a) the target
+                          # was crossed 6 times by SHORTEST-possible bursts - the
+                          # rover cannot move less than one burst here - or
+                          # (b) the budget ran out while still converging.
+                          # 2.6 deg on TURN 1 is 37 mm at the elbow of an
+                          # 819 mm leg; the route had 124 mm of clearance.
+TURN_PROGRESS_DEG = 0.3   # out of budget but the last burst still closed this
+                          # much: keep going (up to TURN_MAX_BURSTS_CLOSE).
 SPEED_MIN, SPEED_MAX = L.BOUNDS["speed"][1], L.BOUNDS["speed"][2]
 SPEED_GAIN = 0.5
 RATE_HEADROOM = 1.25      # how much faster than the MEASURED rate a burst is
@@ -164,12 +188,27 @@ class StrongTurn:
         self.store = L.load()
         self.speed = self.store["speed"]
         self.speed_samples = 0
+        self.seen = {}          # duty -> measured deg/s of its recent bursts
 
     def _save_speed(self):
         L.save({"speed": self.speed})       # only what this object learns
 
     def rate_dps(self, duty):
+        mine = self.seen.get(duty)
+        if mine:
+            r = sorted(mine[-TURN_RATE_KEEP:])
+            return r[len(r) // 2]
         return TURN_RATE_DPS.get(duty, 20.0) * self.speed
+
+    def _duty_for(self, rem):
+        """pick_duty, unless duty 42 is measured to be stalling."""
+        duty = self.pick_duty(abs(rem))
+        if (duty == 42 and abs(rem) > TURN_WEAK_ABOVE_DEG and self.seen.get(42) and self.seen.get(50)
+                and self.rate_dps(42) < TURN_WEAK_RATIO * self.rate_dps(50)):
+            self.log("    duty 42 is stalling here (%.1f deg/s vs %.1f at duty 50) - duty 50"
+                     % (self.rate_dps(42), self.rate_dps(50)))
+            duty = 50
+        return duty
 
     @staticmethod
     def pick_duty(deg):
@@ -200,12 +239,27 @@ class StrongTurn:
         dead = 0
         k = 0
         budget = TURN_MAX_BURSTS
+        crossings = 0
+        prev_rem = None
+        last_s = TURN_MAX_BURST_S
         for k in range(TURN_MAX_BURSTS_CLOSE):
-            if k >= budget:
-                break
             rem = G.norm_deg(degrees - turned)
             if abs(rem) < tol:
                 return True, self.pose.heading, "%d burst(s)" % k
+            if prev_rem is not None and (rem > 0) != (prev_rem > 0):
+                crossings += 1
+            if crossings >= 6 and abs(rem) <= TURN_ACCEPT_DEG and last_s <= TURN_MIN_BURST_S + 1e-6:
+                self.c.stop()
+                self.log("    ACCEPTED %+.1f deg off: crossed the target %d times - each burst moves more "
+                         "than the %.1f deg tolerance here" % (rem, crossings, tol))
+                return True, self.pose.heading, "%d burst(s), %+.1f off (burst resolution)" % (k, rem)
+            if k >= budget:
+                if prev_rem is not None and abs(prev_rem) - abs(rem) >= TURN_PROGRESS_DEG:
+                    budget = min(TURN_MAX_BURSTS_CLOSE, budget + 1)
+                    self.log("    burst %d is past the budget but the turn is still closing - one more" % (k + 1))
+                else:
+                    break
+            prev_rem = rem
 
             near = self._nearest_return()
             gap = None if near is None else near[2]
@@ -220,11 +274,12 @@ class StrongTurn:
                 budget = min(TURN_MAX_BURSTS_CLOSE, budget + 1)
                 self.log("    %s" % why)
 
-            duty = self.pick_duty(abs(rem))
+            duty = self._duty_for(rem)
             seconds = self._burst_seconds(rem, duty, dead, shorten)
             self.log("    burst %d: %+.1f deg to go -> duty %d for %.2fs"
                      % (k + 1, rem, duty, seconds))
 
+            last_s = seconds
             got = self._burst(duty, seconds, ccw=(rem > 0.0))
             if got is None:
                 self.log("      no measurement - the LiDAR could not see the "
@@ -244,6 +299,7 @@ class StrongTurn:
                 dead = 0
                 before = self.speed
                 self._learn(duty, seconds, got)
+                self.seen.setdefault(duty, []).append(abs(got) / max(1e-3, seconds))
                 if abs(self.speed - before) > 0.02:
                     self.log("      chassis is turning at x%.2f of "
                              "calibration (was x%.2f)" % (self.speed, before))
@@ -262,6 +318,10 @@ class StrongTurn:
         rem = G.norm_deg(degrees - turned)
         if abs(rem) < tol:
             return True, self.pose.heading, "%d burst(s), landed on the last" % (k + 1)
+        if abs(rem) <= TURN_ACCEPT_DEG and dead == 0:
+            self.log("    ACCEPTED %+.1f deg short after %d bursts (inside %.1f) - the turn was still "
+                     "converging, not stuck" % (rem, k + 1, TURN_ACCEPT_DEG))
+            return True, self.pose.heading, "%d burst(s), %+.1f short (accepted)" % (k + 1, rem)
         return (False, self.pose.heading,
                 "out of burst budget after %d, still %+.1f deg short"
                 % (k + 1, rem))
@@ -393,6 +453,31 @@ XCHECK_AGREE = 0.15       # the LiDAR's answer must be within this fraction
 DRIVE_STALL_S = 3.0
 
 
+def patient_go(drive, distance_mm, reverse=False, label="", stop_when=None, no_obstacle_guard=False):
+    """2026-10-30 operator: "as many people in the room". A leg stopped by something ahead waits and
+    carries on (up to 3 x 3 s: people move, a box does not, and then it stops as before); wheels that
+    did not turn at all get one more try after the bridge has reconnected the board."""
+    total, waits, stalled_once = 0.0, 0, False
+    while True:
+        ok, moved, why = drive._go_once(distance_mm - total, reverse, label, stop_when, no_obstacle_guard)
+        total += moved
+        if ok or distance_mm - total < 40.0:
+            return (True if not ok else ok), total, (why if ok else "completed (%s at the end)" % why)
+        w = str(why)
+        if w.startswith("obstacle") and waits < 3:
+            waits += 1
+            drive.log("    %s - waiting 3 s for it to move (%d/3), %.0f mm to go" % (w, waits, distance_mm - total))
+            drive.c.stop(); drive.c.pump(3.0)
+            continue
+        if w.startswith("stalled") and moved < 20.0 and not stalled_once:
+            stalled_once = True
+            drive.log("    wheels did not turn (%s) - motor link glitch? waiting 5 s for the bridge to "
+                      "reconnect the board, then trying once more" % w)
+            drive.c.stop(); drive.c.pump(5.0)
+            continue
+        return ok, total, why
+
+
 class StraightDrive:
     """One straight leg, corridor-monitored, distance closed on the wheels
     and cross-checked against the LiDAR.
@@ -428,7 +513,14 @@ class StraightDrive:
                                    s.range_max, bearing_deg,
                                    S.CORRIDOR_HALF_MM, XCHECK_MAX_RANGE_MM)
 
-    def go(self, distance_mm, reverse=False, label="", stop_when=None):
+    def go(self, distance_mm, reverse=False, label="", stop_when=None, no_obstacle_guard=False):
+        """_go_once, surviving a motor-link glitch. 2026-10-29 22:57: after the pump spike froze
+        the board link, M2 MOVE 1 read "moved 0mm ... stalled at 0mm" and the mission ended at
+        HOME. The bridge now reconnects the board itself (~4-5 s); wheels that did not turn AT ALL
+        get one more try after that window. A real push against something stalls again."""
+        return patient_go(self, distance_mm, reverse, label, stop_when, no_obstacle_guard)
+
+    def _go_once(self, distance_mm, reverse=False, label="", stop_when=None, no_obstacle_guard=False):
         """Returns (ok, moved_mm, why).
 
         `stop_when(moved_mm)` ends the leg SUCCESSFULLY the moment it returns
@@ -461,7 +553,7 @@ class StraightDrive:
             moved = self.c.travelled_mm()
             s = self.c.scan()
 
-            if s is not None:
+            if s is not None and not no_obstacle_guard:
                 stamp = (s.header.stamp.sec, s.header.stamp.nanosec)
                 near = S.corridor_clear_mm(
                     s.ranges, s.angle_min, s.angle_increment, s.range_max,

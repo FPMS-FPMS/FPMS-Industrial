@@ -39,6 +39,7 @@ SPRAY_SETTLE_S = 1.0      # OPERATOR 2026-09-04: "it should full stop, after
                           # was 1.4s of standing about to answer one question.
 SPRAY_STILL_MM = 3.0      # how far the body may move while being checked
 SPRAY_CHECK_S = 0.3       # ...and how long that check watches for.
+SPRAY_WAIT_S = 3.0        # wait this long for the full stop, then spray anyway
                           # IT HAS TO COME AFTER THE COAST, NOT ACROSS IT.
                           # Folding the stillness check into the whole settle
                           # second meant the body's own coast - 60 to 85mm,
@@ -121,8 +122,8 @@ LOOK_MAX_LEFT_DEG = 200.0 # a left turn bigger than this is a right turn
                           # taking the scenic route - go the short way and
                           # say so, rather than spending a minute of a
                           # battery on politeness to the word "left".
-SPRAY_MS = 2000           # OPERATOR 2026-09-04: "It shoudl stop. Spray for
-                          # 2 seconds. Thats it." Was 3000.
+SPRAY_MS = 3000           # OPERATOR 2026-10-26 21:55: "make it spray for 3s" (M1 and M2).
+                          # 2026-09-04 it was set to 2000 ("Spray for 2 seconds").
 
 # The target is INVISIBLE at pre-flight - it sits below the beam plane at
 # 1200mm - so anything keyed on observing it must fall back to the hardcoded
@@ -394,16 +395,19 @@ class Mission:
         # so rather than trusting the call graph.
         self.c.stop()
         self.c.pump(max(0.0, SPRAY_SETTLE_S - SPRAY_CHECK_S))
-        before = self.c.travelled_mm()
-        self.c.pump(SPRAY_CHECK_S)
-        crept = self.c.travelled_mm() - before
+        # 2026-10-26 operator: no rule may cancel the job - WAIT for the full stop
+        # (up to SPRAY_WAIT_S), then spray; never give up on the spray here.
+        t_wait = 0.0
+        while True:
+            before = self.c.travelled_mm()
+            self.c.pump(SPRAY_CHECK_S)
+            crept = self.c.travelled_mm() - before
+            if crept <= SPRAY_STILL_MM or t_wait >= SPRAY_WAIT_S:
+                break
+            self.c.stop(); t_wait += SPRAY_CHECK_S
         if crept > SPRAY_STILL_MM:
-            self.log("  NOT SPRAYING: still moving (%.0fmm in %.1fs)"
-                     % (crept, SPRAY_CHECK_S))
-            r.failed_at = ("the body was still creeping %.0fmm/%.1fs at the "
-                           "dock - refusing to spray at a moving target"
-                           % (crept, SPRAY_CHECK_S))
-            return False
+            self.log("  still creeping %.0fmm/%.1fs after %.1fs - spraying anyway"
+                     % (crept, SPRAY_CHECK_S, t_wait))
         self.log("  full stop, settled %.1fs (%.0fmm of creep in the last "
                  "%.1fs)" % (SPRAY_SETTLE_S, crept, SPRAY_CHECK_S))
 
@@ -421,6 +425,8 @@ class Mission:
         self.log("  holding still %.1fs for the pump to finish" % hold)
         self.c.stop()
         self.c.pump(hold)
+        if r.sprayed and hasattr(self.act, "spray_check"):
+            self.act.spray_check()
         self.log("  spray done")
         return True
 
