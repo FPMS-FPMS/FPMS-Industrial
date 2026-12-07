@@ -39,6 +39,7 @@ FRAMES
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -68,12 +69,26 @@ DEFAULT_COUNTS_PER_MM = 4.968
 # A positive pwm drives this chassis FORWARD and makes the counts FALL, so
 # forward distance is the NEGATED count delta. Established by observation
 # 2026-10-09 after getting the sign wrong twice.
-ENC_SIGN = -1
+ENC_SIGN = 1    # X1 driver encoders count OPPOSITE to the old yahboom_node (was -1)
 
 # Per-sample sanity bound. At 24 Hz, 20000 counts is >3 m in 40 ms: that is an
 # int32 wrap or a dropped frame, not motion. Such a sample is DISCARDED rather
 # than integrated - a glitch must not teleport the pose.
 MAX_COUNT_JUMP = 20000
+
+
+# 2026-12-02 (M1 turned LEFT for a RIGHT turn at 14:11): the learned sign was lost by a STACK RESTART inside one
+# power-up (locked -1 at 13:27, stack restarted 13:29 -> back to +1 -> the next first turn read mirrored for 0.3 s ->
+# m3_pursuit called it WRONG WAY and flipped its drive into a real left turn). The lock is kept here for the rest of
+# the power-up: /dev/shm is RAM (gone at power-off) and the boot id must match, so a new power-up learns afresh.
+SIGN_FILE = '/dev/shm/fpms_att_yaw_sign.json'
+
+
+def _boot_id():
+    try:
+        return open('/proc/sys/kernel/random/boot_id').read().strip()
+    except OSError:
+        return None
 
 
 def yaw_to_quat(yaw: float):
@@ -90,6 +105,39 @@ class OdomNode(Node):
         self.declare_parameter('start_yaw_deg', 90.0)
         self.declare_parameter('counts_per_mm', DEFAULT_COUNTS_PER_MM)
         self.declare_parameter('publish_tf', True)
+        # map->odom belongs to the LOCALISER. Leave this False whenever
+        # slam_toolbox is running or both will publish the same edge and
+        # TF consumers will see whichever landed last.
+        self.declare_parameter('publish_map_to_odom', False)
+        # THE BOARD'S FUSED YAW RUNS BACKWARDS. Measured 2026-10-14 by
+        # commanding angular.z +0.90 for 1.0 s and reading three sources:
+        #     raw LiDAR scan  +12.24 deg  (residual 0.087, confident)
+        #     raw gyro-z       +9.74 deg
+        #     /rover/attitude -10.86 deg  <-- right size, WRONG SIGN
+        #
+        # This matters far more than a dashboard digit, because odom->base_link
+        # is slam_toolbox's MOTION PRIOR. Handing slam a prior that says "left"
+        # while the scan says "right" made slam report turns BACKWARDS - the
+        # operator's "the dashboard shows the reverse of whatever turn it
+        # actually does" - and wrecked its position too: it claimed 222 mm of
+        # drift during a pivot and placed a stationary rover at (-532, 156),
+        # off the mat. That bad position is what tripped "keepout breached" and
+        # stopped the drive phase before it moved.
+        #
+        # FIXED HERE, NOT AT THE SOURCE, deliberately. yahboom_node applies
+        # gyro_z_corr -0.851 to the gyro RATE but nothing to the fused yaw, so
+        # /rover/attitude is the odd one out and four nodes read it. drive_node
+        # uses it in the DriveDistance/TurnTo action path, which demonstrably
+        # works - it reversed onto HOME to 15 mm. Negating the topic would have
+        # silently inverted that working path, which is precisely the
+        # double-fix trap that caused the mirrored pivot in the first place.
+        # So the correction is applied by the one consumer whose fault is
+        # proven. If /rover/attitude is ever fixed at source, set this to +1.
+        # NEW CHASSIS 2026-11-03: the board's fused yaw now runs the RIGHT way (gyro -25.8 for a real right
+        # turn, operator saw it turn right, dashboard showed left). Old chassis needed -1.0.
+        self.declare_parameter('att_yaw_sign', 1.0)
+        self.declare_parameter('arena_tf_file',
+                               '/home/ubuntu/.fpms_arena_tf.json')
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_link')
@@ -103,6 +151,22 @@ class OdomNode(Node):
                          history=HistoryPolicy.KEEP_LAST)
         self.create_subscription(TwistStamped, 'rover/velocity', self.on_vel, qos)
         self.create_subscription(Vector3Stamped, 'rover/attitude', self.on_att, qos)
+        # AUTO-SIGN (2026-11-03): the board yaw's direction is checked against the raw gyro every power-up.
+        from sensor_msgs.msg import Imu as _Imu
+        self.create_subscription(_Imu, '/imu/data_raw', self.on_imu, qos)
+        self.gz, self.gz_t, self.att_prev = None, 0.0, None
+        self.att_sign = float(self.get_parameter('att_yaw_sign').value)
+        self.sign_bad = self.sign_good = 0
+        self.sign_locked = False
+        try:                                    # 2026-12-02: the sign learned earlier in THIS power-up (see SIGN_FILE)
+            d = json.load(open(SIGN_FILE))
+            if d.get('boot_id') and d.get('boot_id') == _boot_id() and d.get('sign') in (1, -1) and d.get('locked'):
+                self.att_sign, self.sign_locked = float(d['sign']), True
+                self.get_logger().info('board heading direction RESTORED for this power-up (att_yaw_sign %+.0f, '
+                                       'learned %s) - a stack restart does not re-learn it'
+                                       % (self.att_sign, time.strftime('%H:%M:%S', time.localtime(d.get('t', 0)))))
+        except Exception:                       # noqa: BLE001 - no file / other power-up = learn as before
+            pass
         self.create_subscription(Int32MultiArray, 'rover/encoders', self.on_enc, qos)
 
         self.pub_odom = self.create_publisher(Odometry, 'odom', 10)
@@ -134,7 +198,15 @@ class OdomNode(Node):
         # map -> odom is static: it is the placement, and it only changes on a
         # reset.
         self.static_tf = StaticTransformBroadcaster(self)
-        self._publish_map_to_odom()
+        if bool(self.get_parameter('publish_map_to_odom').value):
+            self._publish_map_to_odom()
+        # read the arena transform once; the planner uses the same file
+        self._arena_tf = None
+        self._arena_tf_mtime = None
+        self._load_arena_tf()
+        from tf2_ros import Buffer as _Buf, TransformListener as _TL
+        self._tfbuf = _Buf()
+        self._tfl = _TL(self._tfbuf, self)
 
         self.create_service(Empty, 'reset_odom', self.on_reset)
         self.create_timer(0.05, self.tick)          # 20 Hz
@@ -149,13 +221,48 @@ class OdomNode(Node):
             self.wz = m.twist.angular.z
             self.last_v = time.time()
 
+    def on_imu(self, m):
+        self.gz, self.gz_t = m.angular_velocity.z, time.time()     # rad/s, + = LEFT (physical axis)
+
     def on_att(self, m: Vector3Stamped):
         with self.lock:
-            y = m.vector.z
+            a, now = m.vector.z, time.time()            # the board's fused yaw, RAW (rad)
             if self.yaw0 is None:
-                self.yaw0 = y
+                self.yaw0 = a                           # RAW start yaw: heading is relative to it
+            # AUTO-SIGN: while turning, does the board yaw move the same way as the gyro?
+            if (self.att_prev is not None and not self.sign_locked and self.gz is not None
+                    and now - self.gz_t < 0.3):
+                d = math.atan2(math.sin(a - self.att_prev[0]), math.cos(a - self.att_prev[0]))
+                dt = now - self.att_prev[1]
+                if dt > 0 and abs(self.gz) > math.radians(8.0) and abs(d) / dt > math.radians(4.0):
+                    if (self.att_sign * d > 0) == (self.gz > 0):
+                        self.sign_good += 1
+                        self.sign_bad = 0
+                        if self.sign_good >= 5:
+                            self.sign_locked = True
+                            try:                # 2026-12-02: keep it for the rest of this power-up
+                                with open(SIGN_FILE + '.tmp', 'w') as f:
+                                    json.dump({'sign': int(self.att_sign), 'locked': True, 'boot_id': _boot_id(),
+                                               't': time.time()}, f)
+                                import os as _os
+                                _os.replace(SIGN_FILE + '.tmp', SIGN_FILE)
+                            except Exception as e:  # noqa: BLE001
+                                self.get_logger().warning('could not keep the heading sign: %s' % e)
+                            self.get_logger().info('board heading direction CONFIRMED against the gyro '
+                                                   '(att_yaw_sign %+.0f) - locked for this power-up' % self.att_sign)
+                    else:
+                        self.sign_bad += 1
+                        self.sign_good = 0
+                        if self.sign_bad >= 3:
+                            self.att_sign = -self.att_sign
+                            self.sign_bad = 0
+                            self.get_logger().warning('board heading ran BACKWARDS against the gyro - '
+                                                      'att_yaw_sign flipped to %+.0f (heading mirrored to correct)'
+                                                      % self.att_sign)
+            self.att_prev = (a, now)
+            y = self.att_sign * (a - self.yaw0)
             # Relative to the yaw at start, so odom begins at 0 as REP-105 wants.
-            self.yaw = math.atan2(math.sin(y - self.yaw0), math.cos(y - self.yaw0))
+            self.yaw = math.atan2(math.sin(y), math.cos(y))
             self.have_yaw = True
 
     def on_enc(self, m: Int32MultiArray):
@@ -252,14 +359,42 @@ class OdomNode(Node):
         sy = float(self.get_parameter('start_y_mm').value)
         syaw = math.radians(float(self.get_parameter('start_yaw_deg').value))
         c, s = math.cos(syaw), math.sin(syaw)
-        ax = sx + (x * c - y * s) * 1000.0
-        ay = sy + (x * s + y * c) * 1000.0
+        # PREFER TF. map->base_link is slam_toolbox's answer, corrected for
+        # slip; start + odom is dead reckoning and cannot be. Taking it
+        # through the same arena transform the planner uses means the
+        # dashboard and the planner can never disagree about where the
+        # rover is - which they silently did until 2026-10-11.
+        self._load_arena_tf()
+        ax = ay = None
+        ayaw = syaw + yaw
+        frame = 'arena_from_odom'
+        if self._arena_tf is not None:
+            try:
+                tr = self._tfbuf.lookup_transform(
+                    self.map_frame, self.base_frame, rclpy.time.Time())
+                q_ = tr.transform.rotation
+                mh = math.atan2(2.0*(q_.w*q_.z + q_.x*q_.y),
+                                1.0 - 2.0*(q_.y*q_.y + q_.z*q_.z))
+                dx_, dy_, th_ = self._arena_tf
+                th_ = math.radians(th_)
+                ci, si = math.cos(-th_), math.sin(-th_)
+                ux = tr.transform.translation.x*1000.0 - dx_
+                uy = tr.transform.translation.y*1000.0 - dy_
+                ax = ci*ux - si*uy
+                ay = si*ux + ci*uy
+                ayaw = mh - th_
+                frame = 'arena_from_tf'
+            except Exception:
+                ax = ay = None
+        if ax is None:
+            ax = sx + (x * c - y * s) * 1000.0
+            ay = sy + (x * s + y * c) * 1000.0
         p = PoseStamped()
         p.header.stamp = stamp
-        p.header.frame_id = self.map_frame
+        p.header.frame_id = frame
         p.pose.position.x = ax
         p.pose.position.y = ay
-        aq = yaw_to_quat(syaw + yaw)
+        aq = yaw_to_quat(ayaw)
         p.pose.orientation.x, p.pose.orientation.y, \
             p.pose.orientation.z, p.pose.orientation.w = aq
         self.pub_arena.publish(p)
@@ -278,6 +413,24 @@ class OdomNode(Node):
         t.transform.rotation.x, t.transform.rotation.y, \
             t.transform.rotation.z, t.transform.rotation.w = q
         self.static_tf.sendTransform(t)
+
+    def _load_arena_tf(self):
+        """(Re)read the arena transform if it changed. RESET POSE rewrites it."""
+        import json as _json
+        import os as _os
+        try:
+            f = self.get_parameter('arena_tf_file').value
+            m = _os.stat(f).st_mtime
+            if m == self._arena_tf_mtime:
+                return
+            d = _json.load(open(f))
+            self._arena_tf = (d['dx_mm'], d['dy_mm'], d['theta_deg'])
+            self._arena_tf_mtime = m
+            self.get_logger().info(
+                'arena transform reloaded: dx %.0f dy %.0f theta %.1f'
+                % self._arena_tf)
+        except Exception:
+            pass
 
     def on_reset(self, req, resp):
         with self.lock:

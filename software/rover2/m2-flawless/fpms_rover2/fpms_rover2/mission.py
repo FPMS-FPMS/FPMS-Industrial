@@ -63,6 +63,12 @@ M2_LIDAR_MIN_TURN_DEG = 2.0
 FIND_WIN_DEG = 45.0          # 2026-11-21: look for the REAL tree this far either side of where the pose puts it
 FIND_MAX_R_MM = 900.0        # ... and this far out (the dock can be ~500 mm from it)
 TREE_POS_TOL_MM = float(os.environ.get("M2_TREE_POS_TOL", "300"))   # a cluster this close to M2's coordinate IS the tree
+# 2026-12-04 operator "it also sprayed too much right of the zone": a person stood ~25 cm from M2 (camera: 'Aryan').
+# Their cluster, 253-265 mm from M2's coordinate, passed the 300 mm gate whenever the tree's own cluster did not win,
+# and the FINAL turned onto THEM (16:06: -24.8 deg, then sprayed ~37 deg right of the tree; 15:56: -22.8 deg). The real
+# tree measured 49 and 99 mm from the coordinate. The FINAL approach (M2's last aim, close-in and spray aim) now only
+# takes a cluster within this; nothing that close = the pose aim it already checked (FINAL check), spraying from there.
+FINAL_TREE_TOL_MM = float(os.environ.get("M2_FINAL_TREE_TOL", "150"))
 TREE_MAX_W_MM = 250.0        # wider than this is not the trunk / pot (a wall, two people)
 TREE_FACE_TO_CENTRE_MM = 40.0  # the LiDAR sees the trunk's face; its centre is ~this further
 FINAL_STALL_S = 0.6          # close-in: no 5 mm of progress for this long = touching something low -> stop
@@ -348,6 +354,10 @@ LIVE_WATCH_HITS = 2           # ... on this many checks in a row
 LIVE_TURN_RETRIES = 2         # 2026-11-30: a refused route turn -> make room + re-plan this many times, then short bursts
 LIVE_ROOM_MM = 60.0           # ...moving this far away from the blocker each time
 LIVE_MAX_REPLANS = 4          # blocked legs before giving up
+# 2026-12-02 operator ("check all code for any errors that stop it from moving - I don't want any"): no route at the
+# 85 mm floor used to end M2 before it moved ("no two-leg route clears 85mm"). Try these body gaps next - all above
+# LIVE_WATCH_GAP_MM, so the live guard does not stop the very leg it was given, and never into a touch.
+FALLBACK_GAPS_MM = (70.0, 62.0)
 LIVE_MAX_LEGS = 6             # legs in total, whatever happens
 LIVE_BACKOFF_MM = 150.0       # boxed in with something close ahead: back off this much once
 M2_FACE_TOL_DEG = 2.5                               # after the smooth turn, correct only beyond this
@@ -462,6 +472,8 @@ class Mission:
                         ARRIVE_MM, report=self.log)
         if route is None and M2_LIVE:
             route = P.plan_multi(self.pose.xy, self.pose.heading, target, obstacles, ARRIVE_MM, report=self.log)
+            if route is None:
+                route = self._plan_lower(target, obstacles)
         if route is None:
             best = P.best_achievable_gap_mm(self.pose.xy, target, obstacles,
                                             ARRIVE_MM)
@@ -668,9 +680,23 @@ class Mission:
         route = P.solve(self.pose.xy, self.pose.heading, target, obstacles, ARRIVE_MM, report=self.log)
         if route is None:
             route = P.plan_multi(self.pose.xy, self.pose.heading, target, obstacles, ARRIVE_MM, report=self.log)
+        if route is None:
+            route = self._plan_lower(target, obstacles)
         if route is not None:
             self.log("  " + route.describe().replace("\n", "\n  "))
         return route
+
+    def _plan_lower(self, target, obstacles):
+        """2026-12-02: no route keeps the 85 mm floor - the multi-leg planner at FALLBACK_GAPS_MM (still above the live
+        guard's LIVE_WATCH_GAP_MM). None only if even the lowest finds nothing."""
+        for g in FALLBACK_GAPS_MM:
+            self.log("  no route keeps %.0f mm - NOT stopping: trying %.0f mm of body clearance (the live guard ends a "
+                     "leg at %.0f)" % (P.MIN_GAP_MM, g, LIVE_WATCH_GAP_MM))
+            route = P.plan_multi(self.pose.xy, self.pose.heading, target, obstacles, ARRIVE_MM, min_gap_mm=g,
+                                 report=self.log)
+            if route is not None:
+                return route
+        return None
 
     def _keep_next_leg(self, route, legs, target):
         """At a corner: the rest of the planned route, re-aimed from the LIVE pose, if a fresh survey says it still
@@ -1072,10 +1098,12 @@ class Mission:
         self.log("  LIDAR AIM: %s seen at %+.1f deg (the pose said %+.1f): %s" % (name, b, exp_b, txt))
         return b
 
-    def _tree_at_target(self, target, name):
+    def _tree_at_target(self, target, name, tol=None):
         """The tree identified by POSITION: (bearing + = left of the nose, nearest range, distance of its centre from the
         target coordinate) of the LiDAR cluster nearest the target within TREE_POS_TOL_MM, agreed by 2 of 3 fresh scans;
-        or None. Uses the live pose (a 30 cm pose error makes this miss - then it sprays from where it is, never rams)."""
+        or None. Uses the live pose (a 30 cm pose error makes this miss - then it sprays from where it is, never rams).
+        tol = the gate (default TREE_POS_TOL_MM; the FINAL approach uses FINAL_TREE_TOL_MM)."""
+        tol = TREE_POS_TOL_MM if tol is None else tol
         p = self.perc.live_pose()
         if p is None:
             self.log("  TREE: no live pose - cannot place what the LiDAR sees")
@@ -1091,13 +1119,13 @@ class Mission:
                     continue
                 xy = G.project(p[:2], G.norm_deg(p[2] + mid), rng + TREE_FACE_TO_CENTRE_MM)
                 d = G.dist_mm(xy, target)
-                if d <= TREE_POS_TOL_MM and (best is None or d < best[2]):
+                if d <= tol and (best is None or d < best[2]):
                     best = (mid, rng, d)
             if best is not None:
                 seen.append(best)
         if not seen:
             self.log("  TREE: nothing within %.0f mm of %s's coordinate (pose (%.0f, %.0f) h %+.1f)"
-                     % (TREE_POS_TOL_MM, name, p[0], p[1], p[2]))
+                     % (tol, name, p[0], p[1], p[2]))
             return None
         bs = sorted(q[0] for q in seen)
         med = bs[len(bs) // 2]
@@ -1182,7 +1210,7 @@ class Mission:
         # 2026-11-21 operator "It rammed into zone!": FIND the real tree and close in by ITS measured range - never
         # drive at the stored coordinate blind (the zone's moss / fence are under the scan plane).
         self.c.stop(); self.c.pump(0.4)
-        seen = self._tree_at_target(target, name)
+        seen = self._tree_at_target(target, name, tol=FINAL_TREE_TOL_MM)
         if seen is None:
             self.log("  FINAL: no tree found at %s's coordinate - NOT closing in (it would drive blind); spraying from here"
                      % name)
@@ -1195,7 +1223,7 @@ class Mission:
             if ok:
                 turned += tb
             self.c.stop(); self.c.pump(FINAL_SETTLE_S)
-            again = self._tree_at_target(target, name)
+            again = self._tree_at_target(target, name, tol=FINAL_TREE_TOL_MM)
             if again is None:
                 self.log("  FINAL: lost the tree after turning onto it - NOT closing in; spraying from here")
                 return turned, 0.0
@@ -1223,7 +1251,7 @@ class Mission:
         self.log("  FINAL: moved %.0f mm (%s), %s mm from %s (want %.0f)"
                  % (moved, why, "%.0f" % G.dist_mm(p3[:2], target) if p3 else "?", name, M2_STOP_MM))
         # 2026-11-21 audit H3: the tree was found by position - aim at IT, never back at the stored coordinate + bias
-        tree2 = self._tree_at_target(target, name)
+        tree2 = self._tree_at_target(target, name, tol=FINAL_TREE_TOL_MM)
         if tree2 is not None:
             tb2 = tree2[0]
             if abs(tb2) >= M2_LIDAR_MIN_TURN_DEG:

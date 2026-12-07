@@ -10,6 +10,11 @@
 Gold medallists at the World Robot Olympiad Canada National Final 2026, representing Canada
 at the WRO International Final in San Juan, Puerto Rico.
 
+**The FPMS software, layer by layer:**
+
+| [Mission loop](layers/1-mission-loop/) | [Water refill](layers/2-water-refill/) | [Navigation](layers/3-navigation/) | [Motor control](layers/4-motor-control/) | [Cortex & communication](layers/5-cortex-communication/) |
+|---|---|---|---|---|
+
 ---
 
 ## The problem
@@ -75,6 +80,16 @@ shutdown in cruise, position hold against 10 m/s wind, a full autonomous mission
 numerical stability across frame rates. Full method: [flight simulator](docs/drone/SIMULATOR.md).
 
 ## Documentation
+
+**Software by layer**: each page covers Rover 1, Rover 2 and Cortex, with links into the code.
+1. [Mission loop](layers/1-mission-loop/): sense → decide → drive → spray → return, warm starts, STOP
+2. [Water refill](layers/2-water-refill/): spraying, refilling at the water station, counting the water
+3. [Navigation](layers/3-navigation/): where the rover is, what is in the way, which way to go
+4. [Motor control](layers/4-motor-control/): wheels, gyro-stopped turns, the motor bridge's safety gates
+5. [Cortex & communication](layers/5-cortex-communication/): the ground station, FPMS_Net, ESP-NOW, ROS 2, ssh
+
+All the code is in [`software/`](software/): [Rover 1](software/rover1/), [Rover 2](software/rover2/),
+[Cortex](software/cortex/) and the [hub](software/hub/).
 
 **Ground rovers**
 - [Rover overview](docs/rovers/README.md) — two rovers, one rebuilt from the national champion

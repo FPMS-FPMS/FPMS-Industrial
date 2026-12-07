@@ -243,4 +243,19 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # 2026-12-02 operator ("check all code for any errors that stop it from moving - I don't want any"): Cortex runs
+    # `ready.py --release ... && <mission>`, so ANY crash in here (ROS failing to start in the e-stop probe, waterd
+    # hanging, a bad argument) silently cancelled M1 / FIREWALL / REFILL. Now a crash is logged and the mission goes.
+    # The ONE deliberate refusal stays: an AUTOMATIC start just after the operator pressed STOP (exit 1 from main).
+    try:
+        rc = main()
+    except SystemExit:
+        raise
+    except BaseException as e:                       # noqa: BLE001 - never let this helper block a mission
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        import traceback
+        print("RELEASE: helper error (%s: %s) - NOT blocking the mission" % (type(e).__name__, e), flush=True)
+        traceback.print_exc(limit=3)
+        rc = 0 if "--release" in sys.argv else 1
+    sys.exit(rc)

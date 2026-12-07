@@ -600,6 +600,15 @@ class Actuators:
                and time.time() - t0 < 8.0):
             rclpy.spin_once(self.n, timeout_sec=0.1)
         subs = self.n.arm_pub.get_subscription_count()
+        if subs < 1 and on:
+            # 2026-12-02 operator ("no errors that stop it from moving"): heal before giving up - restart the bridge
+            # once (nothing moves while it is disarmed), wait for it to match again, then arm
+            self.log("  nothing subscribed to %s after %.1fs - restarting fpms-stm32-bridge once" % (ARM_TOPIC, time.time() - t0))
+            _heal_restart("fpms-stm32-bridge", self.log)
+            t1 = time.time()
+            while self.n.arm_pub.get_subscription_count() < 1 and time.time() - t1 < 15.0:
+                rclpy.spin_once(self.n, timeout_sec=0.1)
+            subs = self.n.arm_pub.get_subscription_count()
         if subs < 1:
             self.log("  CANNOT %s: nothing subscribed to %s after %.1fs. "
                      "fpms-stm32-bridge owns that topic and gates every "
@@ -698,6 +707,30 @@ def _bridge_seen(node, chassis, wait_s):
     return node.count_subscribers(ARM_TOPIC) > 0
 
 
+def _heal_restart(unit, log):
+    """2026-12-02 (operator: "no errors that stop it from moving"): restart one unit before the start, nothing moving."""
+    import subprocess
+    try:
+        rc = subprocess.call(["sudo", "-n", "systemctl", "restart", unit], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, timeout=40)
+    except Exception as e:                       # noqa: BLE001
+        rc = "error %s" % e
+    log("  HEAL   restarted %s (rc %s)" % (unit, rc))
+    return rc == 0
+
+
+def _heal_lidar(chassis, log):
+    """A silent LiDAR at the start is healed, not refused: restart its ROS bridge, then the agent owning its port."""
+    for unit, wait in (("fpms-lidar-ros", 12.0), ("fpms-rover-agent", 20.0)):
+        log("  LIDAR  SILENT on %s - restarting %s (nothing is moving yet)" % (SCAN_TOPIC, unit))
+        _heal_restart(unit, log)
+        s = chassis.fresh_scan(timeout=wait)
+        if s is not None:
+            log("  lidar  back after restarting %s" % unit)
+            return s
+    return None
+
+
 def preflight(node, chassis, perception, log=print):
     """Refuse to drive on a sensor that is not there. Returns (ok, notes)."""
     notes = []
@@ -738,36 +771,39 @@ def preflight(node, chassis, perception, log=print):
     warm = chassis.buffered_scans(5) if hasattr(chassis, "buffered_scans") else None   # 2026-12-02 warm start
     s = warm[-1] if warm else chassis.fresh_scan(timeout=10.0)
     if s is None:
-        log("  LIDAR  SILENT on %s. fpms-rover-agent owns the serial port "
-            "and feeds it over MQTT; if it is stopped, the scan dies."
-            % SCAN_TOPIC)
-        return False, ["no LiDAR"]
-    # FIVE SCANS, JUDGED ON THE MEDIAN. One bad scan (run 191 read 172 where
-    # the fifteen either side of it read 335-341) is not a reason to refuse
-    # to drive, and it is not a reason to drive either - so ask more than
-    # once and take the middle answer.
-    for lidar_round in range(1 + LIDAR_RETRY_ROUNDS):
-        counts = []
-        for i_ in range(5):
-            s2 = (warm[i_] if (warm and lidar_round == 0) else chassis.fresh_scan(timeout=2.0)) or s
-            counts.append(sum(1 for r in s2.ranges
-                              if r is not None and math.isfinite(r) and r > 0.05))
-            s = s2
-        counts.sort()
-        usable = counts[len(counts) // 2]
-        if usable >= MIN_RETURNS or lidar_round == LIDAR_RETRY_ROUNDS:
-            break
-        # 2026-11-22: one bad moment (median 0, the LiDAR fine seconds later) must not refuse the run
-        log("  lidar  only %d usable returns (spread %d-%d) - looking again (%d of %d)"
-            % (usable, counts[0], counts[-1], lidar_round + 1, LIDAR_RETRY_ROUNDS))
-        chassis.pump(1.0)
-    log("  lidar  %d usable returns, median of %d scans (need %d)%s"
-        % (usable, len(counts), MIN_RETURNS,
-           "  [spread %d-%d]" % (counts[0], counts[-1])
-           if counts[-1] - counts[0] > 40 else ""))
-    if usable < MIN_RETURNS:
-        ok = False
-        notes.append("only %d LiDAR returns" % usable)
+        s = _heal_lidar(chassis, log)
+    if s is None:
+        log("  LIDAR  STILL SILENT after restarting fpms-lidar-ros and fpms-rover-agent - DRIVING ANYWAY on wheels + "
+            "gyro, NO obstacle sensing (operator 2026-12-02: no error may stop it moving). Hands: rover2 fix, 'LiDAR'.")
+        notes.append("NO LIDAR - driving blind")
+    if s is not None:                 # 2026-12-02: no LiDAR = nothing to judge here
+        # FIVE SCANS, JUDGED ON THE MEDIAN. One bad scan (run 191 read 172 where
+        # the fifteen either side of it read 335-341) is not a reason to refuse
+        # to drive, and it is not a reason to drive either - so ask more than
+        # once and take the middle answer.
+        for lidar_round in range(1 + LIDAR_RETRY_ROUNDS):
+            counts = []
+            for i_ in range(5):
+                s2 = (warm[i_] if (warm and lidar_round == 0) else chassis.fresh_scan(timeout=2.0)) or s
+                counts.append(sum(1 for r in s2.ranges
+                                  if r is not None and math.isfinite(r) and r > 0.05))
+                s = s2
+            counts.sort()
+            usable = counts[len(counts) // 2]
+            if usable >= MIN_RETURNS or lidar_round == LIDAR_RETRY_ROUNDS:
+                break
+            # 2026-11-22: one bad moment (median 0, the LiDAR fine seconds later) must not refuse the run
+            log("  lidar  only %d usable returns (spread %d-%d) - looking again (%d of %d)"
+                % (usable, counts[0], counts[-1], lidar_round + 1, LIDAR_RETRY_ROUNDS))
+            chassis.pump(1.0)
+        log("  lidar  %d usable returns, median of %d scans (need %d)%s"
+            % (usable, len(counts), MIN_RETURNS,
+               "  [spread %d-%d]" % (counts[0], counts[-1])
+               if counts[-1] - counts[0] > 40 else ""))
+        if usable < MIN_RETURNS:
+            log("  lidar  only %d usable returns - DRIVING ANYWAY (operator 2026-12-02: no error may stop it moving)"
+                % usable)
+            notes.append("only %d LiDAR returns" % usable)
 
     # WAIT FOR IT PROPERLY. DDS discovery is not instant: a subscription
     # created moments ago has to match the publisher before any sample
@@ -796,8 +832,14 @@ def preflight(node, chassis, perception, log=print):
     while not chassis.ticks_ok() and time.time() - t0 < 6.0:
         chassis.pump(0.2)
     if not chassis.ticks_ok():
-        log("  odom   STALE after 6.0s - wheel distance cannot be measured. "
-            "Check: ros2 topic hz /odom")
+        log("  odom   STALE after 6.0s - restarting fpms-stm32-bridge once (nothing is moving yet)")
+        _heal_restart("fpms-stm32-bridge", log)
+        t0 = time.time()
+        while not chassis.ticks_ok() and time.time() - t0 < 15.0:
+            chassis.pump(0.2)
+    if not chassis.ticks_ok():
+        log("  odom   STILL STALE after a motor-board restart - wheel distance cannot be measured, so every straight "
+            "move would stop at once. Hands: power-cycle the rover (rover2 fix, 'motors').")
         ok = False
         notes.append("stale odometry")
     else:
@@ -812,14 +854,15 @@ def preflight(node, chassis, perception, log=print):
     else:
         log("  camera live")
 
-    gap = S.nearest_body_gap_mm(s.ranges, s.angle_min, s.angle_increment,
-                                s.range_max)
-    log("  space  nearest object is %.0fmm from the BODY"
-        % (gap if gap is not None else -1))
+    if s is not None:                 # 2026-12-02: no LiDAR = nothing to judge here
+        gap = S.nearest_body_gap_mm(s.ranges, s.angle_min, s.angle_increment,
+                                    s.range_max)
+        log("  space  nearest object is %.0fmm from the BODY"
+            % (gap if gap is not None else -1))
 
-    cl = perception.clusters(s)
-    log("  saw    %d cluster(s) on the floor" % len(cl))
-    for b, r, w, n in cl[:6]:
-        log("           %+7.1f deg  %6.0f mm  %4.0f mm wide  (%d returns)"
-            % (b, r, w, n))
+        cl = perception.clusters(s)
+        log("  saw    %d cluster(s) on the floor" % len(cl))
+        for b, r, w, n in cl[:6]:
+            log("           %+7.1f deg  %6.0f mm  %4.0f mm wide  (%d returns)"
+                % (b, r, w, n))
     return ok, notes

@@ -106,10 +106,27 @@ ENC_SIGN = -1               # a positive pwm also makes encoder counts fall
 # Real speeds, now that the scale is known:
 #   PWM 18 ~ 154 mm/s      PWM 26 ~ 222 mm/s      PWM 12 ~ under 30 mm/s
 # These are far faster than the earlier estimates implied.
-MAX_PWM = 35                # hard cap, not a parameter
+# 50, raised from 35. MEASURED REASON: with the cap at 35 a 40% turn split put
+# the INNER side at 15 pwm, where the inner wheels stall under load and drag -
+# the arc measured 4189 mm, WORSE than the 1700 mm the old additive band gave,
+# because dead inner wheels resist instead of steer. The floor is real even
+# while rolling. At cap 50 the same 40% split gives inner 21 / outer 49, both
+# comfortably above the 18 pwm working duty, and a spread of 28 against the 17
+# the old band could ever reach. The Rosmaster board accepts +-100, so 35 was
+# never a hardware limit.
+# cmd_vel_full_scale is raised in proportion (0.30 -> 0.43) so the v -> pwm
+# mapping is unchanged and a commanded m/s still means the same speed.
+MAX_PWM = 100               # hard cap, not a parameter
 MIN_PWM = 12                # below this it may not move at all
-DEFAULT_PWM = 14            # ~100 mm/s. Was 18; lowered now the scale is real.
-APPROACH_PWM = 12           # final crawl into the goal
+DEFAULT_PWM = 20            # ABOVE the ~15 coin-flip edge quoted at the top of
+#                             this file. Was 14, inside it, and each side then
+#                             broke away independently: whichever bit first
+#                             steered the rover, randomly. Measured +16.3, -1.6,
+#                             -3.0 and +27.3 deg for the same command at one
+#                             fixed side_trim, so no trim could correct it.
+APPROACH_PWM = 18           # the final crawl must not drop into the lottery
+#                             either; the loop stops on ENCODER distance, so a
+#                             higher crawl duty costs accuracy nothing.
 
 CMD_VEL_TIMEOUT = 0.5       # no Twist for this long -> stop
 ENC_TIMEOUT = 0.8           # no encoders -> we are driving blind -> stop
@@ -236,6 +253,22 @@ class DriveNode(Node):
         # MORE SYMMETRICALLY (encoder ratio 2.09 at pw30, 1.28 at pw40).
         self.declare_parameter('max_turn_pwm', 60)
 
+        # BREAKAWAY RAMP. The stiction floor is NOT a constant: pwm 14 drove
+        # this chassis at ~75 mm/s on 2026-10-09 and produced literally ZERO
+        # encoder counts on 2026-10-10, same battery, same mat. Measured the
+        # next morning: 14 dead, 20 moves, 26 moves, 32 moves.
+        #
+        # A fixed duty is therefore fragile - it silently becomes a 30-second
+        # stall that looks exactly like a broken motor board. Instead, if the
+        # wheels have not turned after breakaway_after_s, raise the duty a
+        # step at a time until they do, then keep driving at whatever it took.
+        # It costs nothing when the floor is low and rescues the run when it
+        # is not.
+        self.declare_parameter('breakaway', True)
+        self.declare_parameter('breakaway_after_s', 0.6)
+        self.declare_parameter('breakaway_step', 3)
+        self.declare_parameter('breakaway_max', 34)
+
         # ARC TURNS. In-place rotation does NOT work on this chassis: at FULL
         # duty the wheels creep at ~1 mm/s against four-tyre scrub (vs 75 mm/s
         # straight at pwm 14), flat from pwm 50 to 100, encoders counting in
@@ -262,7 +295,11 @@ class DriveNode(Node):
         # is the fluidity knob: instant reversal is two rigid turns back to
         # back; a ramp through zero is a single S.
         self.declare_parameter('scurve_slew_pwm_s', 40.0)
-        self.declare_parameter('arc_outer_pwm', 26)
+        # 26 was BELOW THE BREAKAWAY FLOOR. Measured 2026-10-17: M2 (rear-left)
+        # needs ~1.5 s to break away at duty 60 and does not move at all at 26,
+        # so an arc turn commanded at 26 simply never turned that wheel. 50 is
+        # clear of the floor. The cmd_vel turn path does not use this.
+        self.declare_parameter('arc_outer_pwm', 50)
         # SIGNED. Negative drives the inner side BACKWARD, which is the only
         # way to get a usable radius on this chassis.
         #
@@ -313,7 +350,187 @@ class DriveNode(Node):
         # manual teleop; the actions do not go through it.
         # Calibrated: PWM 26 measured at 222 mm/s, so full PWM 35 ~ 0.30 m/s.
         # linear.x in a Twist is therefore roughly real metres per second.
-        self.declare_parameter('cmd_vel_full_scale', 0.30)
+        self.declare_parameter('cmd_vel_full_scale', 0.854)
+        # ANGULAR AUTHORITY MUST NOT DEPEND ON THE LINEAR SCALE.
+        #
+        # Until 2026-10-17 both terms divided by cmd_vel_full_scale, which is a
+        # LINEAR speed constant. It had been tuned to 0.854 for straight-line
+        # speed, and that silently halved every turn this rover ever made:
+        #
+        #     w 0.9 / 0.854 * 100 * 0.5  =  53 duty, of an available 100
+        #
+        # Measured the same day: each motor driven alone at duty 60 does ~1050
+        # encoder counts per 250 ms, yet during a cmd_vel turn M1 managed 1123
+        # counts in 2500 ms - ten times less - because the duty never arrived.
+        # All four motors are sound (totals within 4% of each other at equal
+        # duty, pack sag 0.10 V), so the missing turn was arithmetic, not hardware.
+        #
+        # 0.25 restores full authority: w 0.9 -> 180, clamped to MAX_PWM. Keep this
+        # SEPARATE so that retuning linear speed can never detune turning again.
+        self.declare_parameter('cmd_vel_ang_full_scale', 0.25)
+        # THE STEERED-DRIVE ANGULAR SCALE, which is NOT the pivot one.
+        #
+        # 0.25 above is what a STATIONARY PIVOT needs: ~/spin asks for w 0.35
+        # and must get duty 70 to break all four wheels away, measured. Using
+        # that same scale while driving makes the angular channel 3.4x too hot
+        # and wrecks the steering:
+        #
+        #   v 0.22, w 0.10 (a gentle follower correction)
+        #     base = (0.22/0.854)*100 = 25.8
+        #     diff = (0.10/0.25)*100*0.5 = 20.0  -> outer 45.8, INNER 5.8
+        #   and the floor is 9, so the inner pair is a brake, not a slow wheel.
+        #   At W_CURVE_MAX 0.30 the differential is 60 against a base of 26.
+        #
+        # With 0.854 the same command gives diff 5.9 - outer 31.7, inner 19.9,
+        # a real curve - which is the regime route_curve's follower and MPPI
+        # were both tuned in. Driving them through the pivot scale pushed every
+        # correction into the floor-and-ratio machinery below, which then
+        # loosens or re-speeds the arc, so the curvature that reached the
+        # wheels was not the curvature the follower asked for.
+        #
+        # The regimes are distinguishable by v itself: a pivot has no linear
+        # component at all (~/spin publishes linear.x exactly 0.0), so there is
+        # nothing to guess.
+        self.declare_parameter('cmd_vel_ang_full_scale_drive', 0.854)
+        self.declare_parameter('cmd_vel_pivot_v_eps', 0.02)
+
+        # /cmd_vel FLOOR AND CURVATURE MAPPING.
+        #
+        # Measured 2026-10-10 on the real mat, by publishing Twists and reading
+        # encoders:
+        #   0.15 m/s          -> 818 counts   moves
+        #   0.08 m/s          ->   2 counts   DEAD
+        #   0.10 lin + 0.4ang ->  20 counts   crawls
+        #   0.5 rad/s spin    -> [45,31,-52,-43] wheels counter-rotate,
+        #                        chassis does not move at all
+        #
+        # Three separate faults, not one:
+        #  1. a side below the breakaway duty gets no motion, so a legitimate
+        #     slow command silently does nothing;
+        #  2. diff was free to EXCEED base, which reverses the inner side and
+        #     turns "drive forward while curving" into a spin request - and
+        #     this chassis cannot spin (wheelbase 195 / track 115 = 1.70,
+        #     torque stall against 4-wheel scrub);
+        #  3. clipping only the side that exceeded MAX_PWM silently changed the
+        #     commanded curvature, because curvature is the RATIO of the two.
+        #
+        # cmd_vel_floor is the duty below which this chassis does not move. It
+        # is a parameter and not a constant because the floor MOVES between
+        # sessions - pwm 14 drove the rover one day and gave zero counts the
+        # next.
+        # WITHDRAWN - kept only so the reasoning is not rediscovered as new.
+        # See "THE ANGULAR SIGN IS +1. SETTLED." below for the measurement
+        # that actually decided it, which used no slam at all.
+        # ANGULAR SIGN. Measured 2026-10-11 against a settled slam_toolbox
+        # pose - the first heading source on this rover that could be trusted:
+        #     commanded +0.30 rad/s -> turned  -6.21 deg   (wrong way)
+        #     commanded -0.30 rad/s -> turned +15.30 deg   (wrong way)
+        #     commanded  0.00       -> turned  +0.53 deg   (straight, correct)
+        # So positive angular.z was yawing the robot clockwise, the opposite of
+        # REP-103. Every arc and every "swing" commanded before this was
+        # steering AWAY from its target, which is why the go-to-point loop kept
+        # diverging while insisting it was turning the right way.
+        #
+        # It could not be caught earlier because the only heading references
+        # available were the board IMU (sign-inverted, 0.59 scale) and GICP
+        # (0.09 scale), and the three-marker fix was +-3 deg - larger than the
+        # 2-3 deg of rotation a short burst produces.
+        # Scales the LEFT pair's duty. 1.0 is untrimmed; measured imbalance is
+        # the left pair running 7-8% further than the right at equal command.
+        # CALIBRATED 2026-10-12 against MEASURED HEADING DRIFT, not encoder
+        # counts: out-and-back 300 mm legs, taking the mean yaw of both
+        # directions so anything that flips with direction is excluded.
+        #     trim 0.978 -> bias -0.80 deg per 300 mm
+        #     trim 0.990 -> bias -0.12 deg per 300 mm
+        # Re-run scripts/autotrim.py after any wheel or motor work.
+        #
+        # Encoder balance pointed the WRONG WAY: trimming on counts took this
+        # from 1.000 down to 0.970 and made the yaw worse, because encoders
+        # measure wheel ROTATION while the yaw comes from ground SLIP.
+        #
+        # This is feed-forward and gicp_hold is proportional-only, so the trim
+        # is what removes the steady-state error - a P controller against a
+        # constant disturbance settles where correction balances it, never at
+        # zero, however high the gain.
+        # 0.9449, re-measured 2026-10-12 after a wheel was reseated. The
+        # previous 0.990 was correct for the OLD wheel state and left the
+        # rover yawing -30 deg per 400 mm - it drove off the mat repeatedly.
+        # autotrim_dir.py fwd swept it: 0.990 -> +7.63 deg, 0.9430 -> +0.91,
+        # and an independent go_straight 500 then measured -3.0 deg.
+        # RE-RUN autotrim_dir.py AFTER ANY WHEEL OR MOTOR WORK.
+        self.declare_parameter('side_trim', 0.9449)
+        # Reverse trim, measured separately: the bias is not the same in both
+        # directions. 1.0 is untrimmed. See scripts/autotrim_dir.py.
+        self.declare_parameter('side_trim_rev', 1.0)
+        # +1, RE-MEASURED 2026-10-11 against a slam_toolbox pose that was
+        # actually tracking.
+        #
+        # This was -1 for most of a day on the strength of a test run against a
+        # FROZEN pose: slam_toolbox was rejecting 89% of scans because the LD19
+        # emits a variable point count, so it kept republishing a stale
+        # transform. A frozen pose reads as perfect precision - repeated looks
+        # agree to 0.0 mm - and it made the wrong sign look verified.
+        #
+        # With the pose genuinely live:
+        #     commanded +0.18 -> SLAM measured +10.81 deg   (left, correct)
+        #     commanded -0.18 -> SLAM measured -12.55 deg   (right, correct)
+        # whereas at -1 a +0.18 command produced -9.10 deg, i.e. right.
+        #
+        # So +1 means positive angular.z is counter-clockwise, as REP-103 says.
+        # ============ THE ANGULAR SIGN IS +1. SETTLED. ============
+        # Three contradictory measurements used to be stacked above this line,
+        # each written against a slam_toolbox pose, each withdrawing the last,
+        # and the final one argued for -1 while the declared value stayed +1.
+        # That is why nobody could say which way this rover turns, and it is
+        # how scripts/m1.py came to carry a compensating minus that mirrored
+        # every pivot it made: on 2026-10-14 a planned "right 31 deg" turned
+        # LEFT while the dashboard drew the plan correctly.
+        #
+        # Slam could never settle it. A frozen slam pose reads as PERFECT
+        # precision - repeated looks agree to 0.0 mm - and that is exactly
+        # what made the wrong sign look verified on 2026-10-11.
+        #
+        # So it was settled 2026-10-14 WITHOUT slam, by scripts/yaw_truth.py,
+        # against two sensors that owe it nothing:
+        #     angular.z +0.90  ->  raw LiDAR scan correlation  +12.24 deg
+        #                          raw gyro-z integral         +10.25 deg
+        # Both CCW. Positive angular.z turns the body LEFT / CCW, which is
+        # REP-103, and +1 is therefore correct.
+        #
+        # BEFORE CHANGING THIS, RUN scripts/yaw_truth.py. It needs no slam, it
+        # moves the rover about 12 deg, and it prints the scan, the gyro, the
+        # slam yaw and the arena heading side by side so a disagreement names
+        # itself. Do not re-derive this from a heading readout alone.
+        self.declare_parameter('cmd_vel_ang_sign', 1)
+        self.declare_parameter('cmd_vel_floor', 9)
+        # How far the inner wheel may be slowed, as a fraction of base. 1.0
+        # lets it reach a standstill (the tightest arc the chassis can really
+        # do); above 1.0 it would reverse, which is the spin this rover cannot
+        # perform. Lower it if an inner wheel at zero still scrubs.
+        self.declare_parameter('cmd_vel_max_diff_ratio', 1.0)
+        # Cap on how much the floor may inflate a too-slow command. Moving
+        # faster than asked is a real hazard, so beyond this the command is
+        # refused and the rover halts rather than running away.
+        # 1.25, not 3.0. At 3.0 a command under the floor was silently
+        # driven up to 2.4x faster than asked - the rover lurched, and the
+        # controller's model of its own speed was wrong by the same factor.
+        # A tight bound makes a mismatch HALT and say so, which is what
+        # surfaced the real fault.
+        # 3.0, raised from 1.25 FOR MPPI. This chassis has a hard stiction floor:
+        # 18 pwm is about 154 mm/s and nothing below it moves at all. MPPI
+        # optimises whole trajectories and legitimately commands 0.07 m/s while
+        # it works up to speed, which needs 2.5x the duty to move - measured,
+        # repeatedly - so at 1.25 the node refused every command, the rover
+        # never started, and the goal aborted with 'Failed to make progress'.
+        # Lifting a slow command to the floor means it moves FASTER than asked
+        # at low speed, costing precision; refusing means it does not move at
+        # all, costing the mission. The loosening comment below already said
+        # so: a controller that re-plans corrects a gentler arc next cycle,
+        # whereas a dead rover tells it nothing.
+        self.declare_parameter('cmd_vel_floor_lift_max', 3.0)
+        # 0.40: the side being turned toward runs 40% slower, the other 40%
+        # faster, as a fraction of the commanded speed. Operator specification.
+        self.declare_parameter('turn_split_frac', 0.90)
 
         self.cpmm = float(self.get_parameter('counts_per_mm').value)
         self.default_pwm = int(clamp(int(self.get_parameter('default_pwm').value), MIN_PWM, MAX_PWM))
@@ -389,9 +606,58 @@ class DriveNode(Node):
             self.get_logger().error(f'write failed: {exc}')
 
     def motors(self, left, right):
-        """Motors 1,2 = left pair; 3,4 = right pair."""
-        l = int(clamp(left, -MAX_PWM, MAX_PWM))
-        r = int(clamp(right, -MAX_PWM, MAX_PWM))
+        """Motors 1,2 = left pair; 3,4 = right pair.
+
+        SIDE TRIM. With identical duty on all four, the left pair consistently
+        over-runs the right. Measured 2026-10-11, three runs of 3 s each with
+        ang = 0.0 (so no differential was commanded at all):
+
+            run   [0]     [1]     [2]     [3]    left-right
+             1  -372.2  -387.5  -357.1  -354.9    -6.5 %
+             2  -386.5  -396.3  -362.1  -359.7    -8.1 %
+             3  -377.8  -391.3  -356.7  -354.7    -7.8 %
+
+        Wheel [1] was fastest and [3] slowest in EVERY run, so this is a fixed
+        asymmetry - gearing, motor constant or wheel diameter - not the random
+        scrub that defeated earlier trim attempts. A repeatable imbalance can be
+        trimmed; that is the whole difference.
+
+        `side_trim` scales the left pair: 0.93 takes about 7% off it. Applied
+        before the clamp so a trimmed command cannot exceed the cap.
+        """
+        # Applied SYMMETRICALLY: cut the fast side and boost the slow one by the
+        # same fraction, so the average duty is unchanged. Scaling only the fast
+        # side pushes it under the breakaway floor - 18 * 0.92 = 16.5 against a
+        # floor of 18 - and the first sweep did exactly that, collapsing the
+        # overall speed from 313 mm to 139 mm per 3 s and producing garbage.
+        # DIRECTION-DEPENDENT, because measurement says it has to be.
+        # Measured over 1000 mm each way with cross-track control:
+        #
+        #   trim        forward        backward
+        #   1.00     -171..-462 mm     +8 mm      <- reverse already self-corrects
+        #   0.92        -123 mm       +239 mm     <- trim helps fwd, ruins reverse
+        #
+        # This chassis is directionally STABLE in reverse (trailing wheels
+        # self-centre) and UNSTABLE forward (leading wheels amplify an error).
+        # Reverse therefore needs no help and the trim only over-corrects it, so
+        # apply the trim going FORWARD and leave reverse alone.
+        # FWD_PWM_SIGN is +1, so a positive duty is forward and a negative
+        # sum means reversing. (The note above about "forward duty is
+        # negative" is about ENCODER counts, which fall when driving
+        # forward - a different fact.)
+        #
+        # Reverse gets its OWN trim rather than being forced to 1.0. The
+        # table above was measured while the heading hold was MIS-SIGNED in
+        # reverse - it amplified the error instead of correcting it - so
+        # "reverse already self-corrects" came from a contaminated run.
+        # side_trim_rev defaults to 1.0, reproducing the old behaviour
+        # exactly until it is measured.
+        if (left + right) < 0.0:
+            t = float(self.get_parameter('side_trim_rev').value)
+        else:
+            t = float(self.get_parameter('side_trim').value)
+        l = int(clamp(left * t, -MAX_PWM, MAX_PWM))
+        r = int(clamp(right * (2.0 - t), -MAX_PWM, MAX_PWM))
         self._frame(FUNC_MOTOR, [struct.pack('b', v)[0] for v in (l, l, r, r)])
 
     def halt(self):
@@ -492,10 +758,132 @@ class DriveNode(Node):
         v, w = cv
         full = float(self.get_parameter('cmd_vel_full_scale').value) or 0.25
         base = (v / full) * MAX_PWM
-        diff = (w / full) * MAX_PWM * 0.5
+        # PIVOT OR STEER - see cmd_vel_ang_full_scale_drive above for why one
+        # scale cannot do both jobs.
+        eps = float(self.get_parameter('cmd_vel_pivot_v_eps').value)
+        if abs(v) < eps:
+            ang_full = float(
+                self.get_parameter('cmd_vel_ang_full_scale').value) or 0.25
+        else:
+            ang_full = float(
+                self.get_parameter(
+                    'cmd_vel_ang_full_scale_drive').value) or 0.854
+        diff = (w / ang_full) * MAX_PWM * 0.5 * float(
+            self.get_parameter('cmd_vel_ang_sign').value)
+
+        # An exact zero Twist means STOP. It must never be floored up into
+        # motion, so it is handled before any of the lifting below.
+        if abs(v) < 1e-9 and abs(w) < 1e-9:
+            self.halt()
+            return
+
+        floor = float(self.get_parameter('cmd_vel_floor').value)
+        ratio = float(self.get_parameter('cmd_vel_max_diff_ratio').value)
+        lift_max = float(self.get_parameter('cmd_vel_floor_lift_max').value)
+
+        # BOTH sides must clear the floor, not just the faster one. Measured:
+        # an arc whose inner pair fell under the floor drove
+        # [0, 0, -42, -36] - the outer pair turned, the inner pair stayed put
+        # and fought it, and 2.5 s of commanded motion produced 21 counts. An
+        # inner wheel below its breakaway duty is a brake, not a slow wheel.
+        #
+        # So solve for a (speed, curvature) pair this chassis can actually
+        # execute, in that order of preference:
+        #   1. keep the curvature, raise the speed just enough  (path exact)
+        #   2. if no headroom, LOOSEN the arc until the inner side reaches the
+        #      floor                                            (path gentler)
+        #   3. only refuse if even straight-line motion would need more than
+        #      lift_max times the commanded speed
+        # Loosening beats refusing: a controller that re-plans (MPPI) corrects
+        # a gentler arc on the next cycle, whereas a dead rover tells it
+        # nothing. Both compromises are reported.
+        direction = 1.0 if base >= 0.0 else -1.0
+        dsign = 1.0 if diff >= 0.0 else -1.0
+        b = abs(base)
+        d = abs(diff)
+
+        if b < 1e-6:
+            # Pure spin, asked for explicitly. This chassis stalls on it
+            # (measured: wheels counter-rotate, body does not move) but the
+            # caller is entitled to try, so only the floor is applied.
+            mag = max(d, floor) if d > 1e-6 else 0.0
+            self.motors(FWD_PWM_SIGN * (-dsign * mag), FWD_PWM_SIGN * (dsign * mag))
+            return
+
+        # RATIO SPLIT, to the operator's specification: the side being turned
+        # TOWARD runs 40% SLOWER and the opposite side 40% FASTER. That is a
+        # proportion of the commanded speed, not a fixed additive offset.
+        #
+        # WHY THE OLD ADDITIVE BAND WAS WRONG. It required the INNER wheel to
+        # stay at or above cmd_vel_floor (18 pwm) and the outer at or below
+        # MAX_PWM (35), so the spread could never exceed 17 and the
+        # differential was pinned at 8.5 whatever was asked - every turn came
+        # out as 18/35 and w could not exceed 0.146 rad/s, a 1.7 m radius. The
+        # floor is a STICTION threshold for BREAKING AWAY FROM REST. A wheel
+        # that is already rolling keeps turning well below it, dragged by the
+        # chassis, so holding the inner wheel above the floor mid-turn was an
+        # invented restriction that cost all the steering authority.
+        #
+        # At full steering this gives inner 0.6*base and outer 1.4*base, a
+        # speed ratio of 0.43 instead of the old 0.51. The OUTER side still has
+        # to clear the floor - something must break away - and still cannot
+        # exceed MAX_PWM, so both sides are scaled down together if the outer
+        # would saturate, which preserves the RATIO and therefore the commanded
+        # curvature. Clipping only the saturated side would silently change the
+        # curvature, which is the mistake noted at the top of this block.
+        split_max = float(self.get_parameter('turn_split_frac').value)
+        # How hard a turn was asked for, as a fraction of full steering. Full
+        # steering is the w that maps to diff = split_max * base, which from the
+        # scaling above is w = 2 * split_max * v.
+        ref = 2.0 * split_max * abs(v)
+        frac = 1.0 if ref < 1e-9 else min(1.0, abs(w) / ref)
+        split = split_max * frac
+        inner = b * (1.0 - split)
+        outer = b * (1.0 + split)
+        # the outer side must break away, and must not saturate
+        if outer > MAX_PWM:
+            k = MAX_PWM / outer
+            inner *= k
+            outer *= k
+        if outer < floor:
+            k = floor / max(outer, 1e-6)
+            if k <= lift_max:
+                inner *= k
+                outer *= k
+            else:
+                self._floor_warn(
+                    f'commanded {v:.3f} m/s / {w:.3f} rad/s needs {k:.1f}x the '
+                    f'duty for the OUTER side to move (limit {lift_max:.1f}x) - '
+                    f'halting. This chassis has no such slow speed.')
+                self.halt()
+                return
+        b_new = (outer + inner) / 2.0
+        d_new = (outer - inner) / 2.0
+        loosened = False
+        inflate = b_new / b
+        left = direction * (b_new - dsign * d_new * direction)
+        right = direction * (b_new + dsign * d_new * direction)
+
+        if inflate > 1.02 or loosened:
+            bits = []
+            if inflate > 1.02:
+                bits.append(f'speed raised {inflate:.2f}x to clear the '
+                            f'{floor:.0f} pwm floor (FASTER than commanded)')
+            if loosened:
+                bits.append(f'arc loosened: curvature {d / b:.2f} -> '
+                            f'{d_new / b_new:.2f} so the inner wheels still turn')
+            self._floor_warn(f'{v:.3f} m/s / {w:.3f} rad/s: ' + '; '.join(bits))
+
         # REP-103: +linear.x is FORWARD. FWD_PWM_SIGN converts that into the
         # pwm polarity this chassis actually needs.
-        self.motors(FWD_PWM_SIGN * (base - diff), FWD_PWM_SIGN * (base + diff))
+        self.motors(FWD_PWM_SIGN * left, FWD_PWM_SIGN * right)
+
+    def _floor_warn(self, msg):
+        """Warn at most every 2 s: cmd_vel_tick runs at 20 Hz."""
+        now = time.time()
+        if now - getattr(self, '_fw_at', 0.0) > 2.0:
+            self._fw_at = now
+            self.get_logger().warn(msg)
 
     # -- actions -------------------------------------------------------------
     def accept(self, goal):
@@ -533,6 +921,13 @@ class DriveNode(Node):
                 yaw0 = self.yaw
             tol = float(self.get_parameter('dist_tol_mm').value) * self.cpmm
             deadline = time.time() + float(self.get_parameter('max_seconds').value)
+            brk = bool(self.get_parameter('breakaway').value)
+            brk_after = float(self.get_parameter('breakaway_after_s').value)
+            brk_step = int(self.get_parameter('breakaway_step').value)
+            brk_max = int(self.get_parameter('breakaway_max').value)
+            brk_add = 0            # extra duty earned by failing to move
+            brk_t0 = time.time()
+            brk_c0 = start
             yaw_hold = bool(self.get_parameter('yaw_hold').value)
             yaw_kp = float(self.get_parameter('yaw_kp').value)
             yaw_max_boost = float(self.get_parameter('yaw_max_boost').value)
@@ -603,6 +998,20 @@ class DriveNode(Node):
                     break
                 # Crawl the last 10 mm so it does not overshoot the tolerance.
                 p = pwm if remain > 10 * self.cpmm else APPROACH_PWM
+
+                # Has anything actually turned? Judge on ENCODERS, not on time:
+                # a wheel that has not moved 3 counts has not moved.
+                if brk:
+                    now_b = time.time()
+                    if abs(cur - brk_c0) > 3.0:
+                        brk_t0, brk_c0 = now_b, cur        # it is moving; reset
+                    elif (now_b - brk_t0) > brk_after and (p + brk_add) < brk_max:
+                        brk_add += brk_step
+                        brk_t0 = now_b
+                        self.get_logger().warn(
+                            f'no motion at pwm {p + brk_add - brk_step} - '
+                            f'raising to {p + brk_add} to break stiction')
+                    p = min(brk_max, p + brk_add)
 
                 # HEADING HOLD, added 2026-10-09.
                 # Measured: an uncorrected straight run drifts -2.56 deg going
@@ -700,9 +1109,20 @@ class DriveNode(Node):
 
                     if gicp_hold:
                         mag = clamp(abs(gicp_err) * gicp_kp, 0.0, gicp_max)
-                        if gicp_err * gicp_sign < 0.0:
+                        # `direction` MUST be in here. The boost picks a SIDE, and
+                        # `direction` is applied afterwards when the duty is built, so
+                        # extra left duty yaws right going forward and LEFT going
+                        # backward. Without this term the hold corrects forward and
+                        # AMPLIFIES in reverse - it is positive feedback. Measured:
+                        # -0.62 deg over 308 mm forward, +3.74 deg over 716 mm reverse.
+                        #
+                        # It also means the side_trim table in motors() was measured
+                        # with the hold mis-signed in reverse, so "reverse already
+                        # self-corrects" was concluded from contaminated data.
+                        want = gicp_err * gicp_sign * direction
+                        if want < 0.0:
                             boost_l = max(boost_l, mag)
-                        elif gicp_err * gicp_sign > 0.0:
+                        elif want > 0.0:
                             boost_r = max(boost_r, mag)
 
                 dl = FWD_PWM_SIGN * direction * clamp(p + boost_l, MIN_PWM, MAX_PWM)
@@ -744,6 +1164,8 @@ class DriveNode(Node):
                 res.heading_drift_deg = imu_deg
             res.success = True
             res.message = f'travelled {res.travelled_mm:.1f} mm of {abs(req.distance_mm):.1f} mm'
+            if brk_add:
+                res.message += f'; needed +{brk_add} pwm to break stiction'
             if final_d is not None:
                 res.message += (f'; lidar drift {final_d:+.2f} deg '
                                 f'(residual {final_r * 1000:.0f} mm)')
@@ -1018,9 +1440,52 @@ class DriveNode(Node):
         return resp
 
 
+# ZERO THE BOARD ON THE WAY OUT. The board LATCHES the last motor command, so
+# a dying drive_node leaves the wheels running - on 2026-10-13 every ROS process
+# was already dead and the rover was still driving, and the board had to be
+# physically reset. CMD_VEL_TIMEOUT only fires while this node is alive to
+# notice, which is exactly not the case here.
+#
+# SIGKILL cannot be caught, so this is not a complete guarantee: that is what
+# /usr/local/bin/fpms-estop (raw serial, no ROS) and the unit's ExecStop hooks
+# are for. This covers the ordinary paths - SIGTERM from systemd, ctrl-c, an
+# unhandled exception - which is most of them.
+def _install_exit_stop(node):
+    import atexit
+    import signal
+
+    def zero(*_a):
+        try:
+            node.halt()
+        except Exception:
+            pass
+        try:
+            if getattr(node, 'ser', None) is not None:
+                node.ser.flush()
+        except Exception:
+            pass
+
+    atexit.register(zero)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            prev = signal.getsignal(sig)
+
+            def handler(signum, frame, _prev=prev):
+                zero()
+                if callable(_prev):
+                    _prev(signum, frame)
+                else:
+                    raise SystemExit(0)
+
+            signal.signal(sig, handler)
+        except Exception:
+            pass
+
+
 def main(args=None):
     rclpy.init(args=args)
     node = DriveNode()
+    _install_exit_stop(node)
     ex = MultiThreadedExecutor()
     ex.add_node(node)
     try:

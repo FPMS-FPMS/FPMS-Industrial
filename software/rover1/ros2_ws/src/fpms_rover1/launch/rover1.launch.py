@@ -8,7 +8,7 @@
   rosbridge_server   ws://<rover>:9090, which the FPMS Cortex panels connect
                      to directly from the browser
 
-ROS_DOMAIN_ID is pinned to 20 by the systemd unit, not here, so a node started
+ROS_DOMAIN_ID is pinned to 21 by the systemd unit, not here, so a node started
 by hand for debugging lands in the same domain as the service.
 
 Humble only. A Jazzy/Iron/Kilted node on this network can crash the robot's
@@ -61,17 +61,17 @@ def generate_launch_description():
     # HOME of 842.5. 1000 - 842.5 = 157.5 mirrors it across the arena, and
     # clears the 150 mm edge_keep with 7.5 mm to spare.
     start_x = DeclareLaunchArgument(
-        'start_x_mm', default_value='157.5',
+        'start_x_mm', default_value='223.0',
         description='where the rover was PLACED, arena mm (bottom-left)')
     start_y = DeclareLaunchArgument(
-        'start_y_mm', default_value='157.5',
+        'start_y_mm', default_value='316.0',
         description='where the rover was PLACED, arena mm')
     start_yaw = DeclareLaunchArgument(
         'start_yaw_deg', default_value='90.0',
         description='which way it was FACING when placed, degrees')
 
     laser_yaw = DeclareLaunchArgument(
-        'laser_yaw', default_value='0.0',
+        'laser_yaw', default_value='0.1062',
         description='scanner yaw vs the chassis, radians (0 = zero-degree ray points forward)')
 
     # WHICH SCANNER DRIVER
@@ -153,6 +153,32 @@ def generate_launch_description():
         }],
     )
 
+    # SCAN RESAMPLER - slam_toolbox does not work without this.
+    #
+    # The LD19 emits a VARIABLE number of range readings per revolution
+    # (measured 500, 501, 502, 503, 504, 505). slam_toolbox registers the
+    # sensor from the first scan it sees and then REJECTS every scan whose
+    # count differs:
+    #     "LaserRangeScan contains 503 range readings, expected 502"
+    # Over 595 scans only 64 were accepted - 89% dropped, silently.
+    #
+    # WHY THAT IS SO DANGEROUS: a dropped scan raises no error, slam_toolbox
+    # simply republishes the previous pose. A frozen pose is indistinguishable
+    # from a perfect one - repeated reads agree to 0.0 mm, which reads as
+    # excellent precision. It invalidated a day of drift, turning-radius and
+    # angular-sign measurements before being found.
+    #
+    # This republishes /scan on /scan_fixed at a fixed 500 points, by nearest
+    # neighbour in angle (NOT interpolation - averaging two ranges across an
+    # object edge invents a surface, and scan matchers are sensitive to that).
+    # slam.yaml must set scan_topic: /scan_fixed.
+    scan_fixer = Node(
+        package='fpms_rover1',
+        executable='scan_fixer',
+        name='scan_fixer',
+        output='screen',
+    )
+
     # READ ONLY: no /cmd_vel subscriber and no motor write path exist in this
     # node. Rover 1's set_motor sign convention is unverified and gets tested
     # with the wheels off the ground, not inferred over SSH.
@@ -196,4 +222,4 @@ def generate_launch_description():
                               laser_z, laser_x, laser_y, laser_yaw,
                               start_x, start_y, start_yaw,
                               d500_vendor, d500_tf, odom,
-                              d500, thermal, yahboom, rosbridge])
+                              d500, thermal, yahboom, scan_fixer, rosbridge])

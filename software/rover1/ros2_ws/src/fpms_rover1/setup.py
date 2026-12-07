@@ -14,7 +14,7 @@ setup(
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='FPMS',
-    maintainer_email='nwadhawan@gmail.com',
+    maintainer_email='scorch.sentinel.fpms@gmail.com',
     description='FPMS Rover 1 ROS 2 nodes',
     license='MIT',
     entry_points={
@@ -26,6 +26,9 @@ setup(
             'drive_node = fpms_rover1.drive_node:main',
             'motion_seq = fpms_rover1.motion_seq:main',
             'yaw_ruler = fpms_rover1.yaw_ruler:main',
+            'zone_map = fpms_rover1.zone_map:main',
+            'scan_fixer = fpms_rover1.scan_fixer:main',
+            'pose_fix = fpms_rover1.pose_fix:main',
         ],
     },
 )

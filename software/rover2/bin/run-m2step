@@ -8,6 +8,9 @@
 ros_env() { source /opt/ros/humble/setup.bash; }
 export ROS_DOMAIN_ID=20
 export FASTRTPS_DEFAULT_PROFILES_FILE=/etc/fpms/fastdds_udp_only.xml
+# 2026-12-03 operator SLEEP (DOZE / DEEP SLEEP buttons): a run wakes Rover 2 - doze: CPU full speed now; deep: LiDAR +
+# camera power on, waits for fresh scans (~4 s). The stopped programs come back after the run. Awake = one file test.
+[ "${1:-}" = --go ] && [ -e /run/fpms-sleep/state ] && sudo -n /usr/local/bin/fpms-sleep wake-mission
 export FPMS_TURN_SPIN_SPEED="${FPMS_TURN_SPIN_SPEED:-80}"  # 2026-11-27 operator: turns too fast, spin 100->80 (slower, less overshoot/coast)
 export M2_FINAL_STANDOFF_MM="${M2_FINAL_STANDOFF_MM:-390}"  # 2026-11-28 op: 100mm less close to tree
 export FPMS_SPRAY_MS="${FPMS_SPRAY_MS:-1500}"  # 2026-11-28 op: faster spray 3000->1500
@@ -19,6 +22,16 @@ case "$1" in
   # --go hands it the go via m2_warm_client.py; exit 99 = none ready -> the normal cold start. FPMS_M2_COLD=1 forces cold.
   --warm-service) ros_env; exec python3 -u scripts/m2_run.py --run --warm "$HOME/.m2warm" ;;
   --go) shift
+        # 2026-12-02 roadmap step 2 part 4 SWITCH: ~/.fpms_m2_simple present = the STRIPPED M2 (m1_simple.py --target M2:
+        # find the tree live - map coordinate + camera + IMU, scripts/m2_finder.py - then M1 SIMPLE's A* there, close-in,
+        # spray, reverse back to where it started, square up). Absent = the proven M2 below, unchanged (the default).
+        # Flip it on the hub: rover2 m2mode simple / rover2 m2mode proven. No warm start for it (cold, same release).
+        if [ -f "$HOME/.fpms_m2_simple" ]; then
+          { ros_env
+            if [ -n "${FPMS_RELEASE+x}" ]; then python3 -u "$HOME/fpms_rover2/scripts/ready.py" --release $FPMS_RELEASE || exit $?; fi
+            echo "(M2 SIMPLE - the stripped M2: find the tree live, A* there, spray, reverse back to the start)"
+            python3 -u scripts/m1_simple.py --run --target M2 "$@"; } 2>&1 | tee ~/m2-last.log; exit ${PIPESTATUS[0]}
+        fi
         [ $# -gt 0 ] && export FPMS_M2_COLD=1      # extra args: only the cold path honours them
         { python3 -u scripts/m2_warm_client.py; rc=$?
           if [ $rc -eq 99 ]; then

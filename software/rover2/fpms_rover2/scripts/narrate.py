@@ -306,37 +306,50 @@ def tb_end(final):
 
 
 def main():
-    last = None
+    # 2026-12-02 competition check: the mission's output runs THROUGH this pipe - if narrate dies, the mission's next
+    # print is a broken pipe and the run dies with it. Bad bytes are replaced; a line it cannot narrate is just passed.
+    try:
+        sys.stdin.reconfigure(errors="replace")
+    except Exception:                        # noqa: BLE001
+        pass
+    st = {"last": None, "in_tb": False}
     shown = set()
-    in_tb = False
     for raw in sys.stdin:
         line = raw.rstrip("\n")
         print(line, flush=True)
-        if TB_START.search(line):
-            in_tb = True
-            continue
-        if in_tb:
-            if not line.strip() or line.startswith((" ", "\t")) or TB_CHAIN.search(line):
-                continue                     # File ... / code / chained-exception headers
-            in_tb = False
-            pr, s = tb_end(line)
-            if pr and pr not in shown:
-                shown.add(pr)
-                print(pr, flush=True)
-            if s and s != last:
-                print(P + s, flush=True)
-                last = s
-            continue
-        pr = problem(line)
+        try:
+            _narrate(line, st, shown)
+        except Exception:                    # noqa: BLE001
+            st["in_tb"] = False
+
+
+def _narrate(line, st, shown):
+    last, in_tb = st["last"], st["in_tb"]
+    if TB_START.search(line):
+        st["in_tb"] = True
+        return
+    if in_tb:
+        if not line.strip() or line.startswith((" ", "\t")) or TB_CHAIN.search(line):
+            return                       # File ... / code / chained-exception headers
+        st["in_tb"] = False
+        pr, s = tb_end(line)
         if pr and pr not in shown:
             shown.add(pr)
             print(pr, flush=True)
-        if state["done"]:
-            continue             # the summary after the verdict repeats the run - stay quiet
-        s = speak(line)
         if s and s != last:
             print(P + s, flush=True)
-            last = s
+            st["last"] = s
+        return
+    pr = problem(line)
+    if pr and pr not in shown:
+        shown.add(pr)
+        print(pr, flush=True)
+    if state["done"]:
+        return               # the summary after the verdict repeats the run - stay quiet
+    s = speak(line)
+    if s and s != last:
+        print(P + s, flush=True)
+        st["last"] = s
 
 
 if __name__ == "__main__":

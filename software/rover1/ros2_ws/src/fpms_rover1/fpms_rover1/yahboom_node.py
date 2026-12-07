@@ -69,6 +69,27 @@ FUNC_REPORT_SPEED = 0x0A
 FUNC_REPORT_MPU_RAW = 0x0B
 FUNC_REPORT_IMU_ATT = 0x0C
 FUNC_REPORT_ENCODER = 0x0D
+
+# PER-WHEEL COUNT SIGN. All four wheels count the SAME WAY, measured.
+#
+# A -1 was briefly applied to m4 here on 2026-10-17 and it was WRONG. It came
+# from driving each motor alone and reading all four encoders:
+#
+#     m1 alone  ->  [ +798, +708, +598,  -585 ]
+#     m4 at +80 gives -2338;  at -80 gives +2518
+#
+# m4 opposing the others there looks like a reversed encoder, but driving ONE
+# wheel does not translate this rover - it PIVOTS it, about a point near the
+# opposite corner. The wheel closest to that centre rolls the other way, so
+# the sign flip was geometry, not wiring.
+#
+# A straight-line drive settles it. Commanded reverse, all four agreed:
+#
+#     straight reverse  ->  [ +971, +960, +977, +960 ]
+#
+# So leave this at all-ones. If a wheel ever does need inverting, prove it on
+# a STRAIGHT drive, never on a single-motor run.
+ENC_WHEEL_SIGN = (1, 1, 1, 1)
 FUNC_REPORT_ICM_RAW = 0x0E
 
 # MPU9250 path (+-500 dps, +-2 g). Kept because the protocol defines it, but
@@ -127,6 +148,47 @@ class YahboomNode(Node):
         self.pub_imu = self.create_publisher(Imu, 'imu/data_raw', qos)
         self.pub_att = self.create_publisher(Vector3Stamped, 'rover/attitude', qos)
         self.pub_bat = self.create_publisher(BatteryState, 'rover/battery', qos)
+        # ACCELEROMETER CORRECTION, as parameters.
+        #
+        # Measured stationary 2026-10-11: (-0.898, -0.600, 9.386), magnitude
+        # 9.448 against gravity's 9.807 - 3.7% low. TWO faults produce exactly
+        # that reading and one measurement cannot separate them:
+        #
+        #   * the scale is 3.7% low, or
+        #   * z carries a -0.36 m/s^2 bias and the scale is correct
+        #
+        # The comment on ICM_ACCEL_COUNTS_PER_G records 10240 as fitting to
+        # within 0.05%, which argues for bias rather than scale. Telling them
+        # apart needs the rover in a SECOND orientation: on its side, z reads
+        # pure bias because gravity no longer acts along it.
+        #
+        # corrected = (raw - bias) * scale
+        # GYRO Z CORRECTION, measured 2026-10-11 against slam_toolbox rotation.
+        #
+        # Four arcs, integrating (gz - bias) over each and comparing with the
+        # heading change SLAM reported for the same move:
+        #
+        #   commanded   gyro said   SLAM said    ratio
+        #     +0.18       +11.37      -9.10     -0.800
+        #     -0.18       -12.83     +11.08     -0.864
+        #     +0.18       +12.14     -11.72     -0.965
+        #     -0.18       -13.14     +11.01     -0.838
+        #                              median   -0.851  (sd 0.061)
+        #
+        # NEGATIVE, so the published yaw rate runs OPPOSITE to real rotation -
+        # the existing negation on this axis is wrong for this board. And the
+        # magnitude over-reads by about 17%: 12.1 deg reported for 10.3 deg of
+        # actual turn. Both are fixed by the single factor -0.851.
+        #
+        # This is the number that matters for turning and drift. The gyro BIAS
+        # needs nothing (0.004 deg/s, i.e. 0.2 deg per minute, well under the
+        # 0.247 deg/s noise floor), and the accelerometer scale barely matters
+        # on a flat mat.
+        self.declare_parameter('gyro_z_corr', -0.851)
+        self.declare_parameter('accel_scale_corr', 1.0)
+        self.declare_parameter('accel_bias_x', 0.0)
+        self.declare_parameter('accel_bias_y', 0.0)
+        self.declare_parameter('accel_bias_z', 0.0)
         self.pub_enc = self.create_publisher(Int32MultiArray, 'rover/encoders', qos)
         self.pub_vel = self.create_publisher(TwistStamped, 'rover/velocity', qos)
         self.pub_mag = self.create_publisher(Vector3Stamped, 'rover/mag_raw', qos)
@@ -134,6 +196,13 @@ class YahboomNode(Node):
 
         self.frames = 0
         self.checksum_errors = 0
+        # Pack endpoints for state of charge. DEFAULTS ASSUME A 3-CELL
+        # LITHIUM PACK (4.2 V/cell full, 3.3 V/cell empty) and are NOT
+        # confirmed against this rover's actual battery.
+        # [[TEAM: confirm the pack - cells and chemistry]]
+        self.declare_parameter('batt_full_v', 12.6)
+        self.declare_parameter('batt_empty_v', 9.9)
+        self.declare_parameter('batt_technology', 3)   # 3 = LIPO
         self.battery_v = None
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
@@ -215,7 +284,27 @@ class YahboomNode(Node):
             # read as "measured, and it is zero".
             b.current = float('nan'); b.charge = float('nan')
             b.capacity = float('nan'); b.design_capacity = float('nan')
-            b.percentage = float('nan')
+            # STATE OF CHARGE from voltage. The pack's endpoints are
+            # parameters because they are a fact about the hardware - see
+            # batt_full_v / batt_empty_v. Under load the voltage sags, so this
+            # reads low while driving and recovers at rest: an indicator, not a
+            # fuel gauge. NaN while the endpoints are unset or nonsensical,
+            # because a wrong percentage is worse than no percentage.
+            full = float(self.get_parameter('batt_full_v').value)
+            empty = float(self.get_parameter('batt_empty_v').value)
+            if full > empty > 0.0 and b.present:
+                frac = (float(self.battery_v) - empty) / (full - empty)
+                b.percentage = float(min(1.0, max(0.0, frac)))
+                b.power_supply_status = (
+                    BatteryState.POWER_SUPPLY_STATUS_DISCHARGING)
+                b.power_supply_health = (
+                    BatteryState.POWER_SUPPLY_HEALTH_GOOD
+                    if b.percentage > 0.05
+                    else BatteryState.POWER_SUPPLY_HEALTH_DEAD)
+                b.power_supply_technology = int(
+                    self.get_parameter('batt_technology').value)
+            else:
+                b.percentage = float('nan')
             self.pub_bat.publish(b)
 
         elif t == FUNC_REPORT_MPU_RAW and len(d) >= 18:
@@ -252,10 +341,15 @@ class YahboomNode(Node):
             m.header.frame_id = self.frame_id
             m.angular_velocity.x = gx * ICM_GYRO_SCALE
             m.angular_velocity.y = -gy * ICM_GYRO_SCALE   # board axes -> REP-103
-            m.angular_velocity.z = -gz * ICM_GYRO_SCALE
-            m.linear_acceleration.x = ax * ICM_ACCEL_SCALE
-            m.linear_acceleration.y = ay * ICM_ACCEL_SCALE
-            m.linear_acceleration.z = az * ICM_ACCEL_SCALE
+            m.angular_velocity.z = (-gz * ICM_GYRO_SCALE
+                                    * float(self.get_parameter('gyro_z_corr').value))
+            _k = float(self.get_parameter('accel_scale_corr').value)
+            m.linear_acceleration.x = (ax * ICM_ACCEL_SCALE
+                                       - float(self.get_parameter('accel_bias_x').value)) * _k
+            m.linear_acceleration.y = (ay * ICM_ACCEL_SCALE
+                                       - float(self.get_parameter('accel_bias_y').value)) * _k
+            m.linear_acceleration.z = (az * ICM_ACCEL_SCALE
+                                       - float(self.get_parameter('accel_bias_z').value)) * _k
             m.orientation_covariance[0] = -1.0     # REP-145: no orientation here
             self.pub_imu.publish(m)
 
@@ -284,7 +378,7 @@ class YahboomNode(Node):
         elif t == FUNC_REPORT_ENCODER and len(d) >= 16:
             e = struct.unpack('<4i', d[0:16])
             m = Int32MultiArray()
-            m.data = list(e)
+            m.data = [sg * v for sg, v in zip(ENC_WHEEL_SIGN, e)]
             self.pub_enc.publish(m)
 
     def _report(self):

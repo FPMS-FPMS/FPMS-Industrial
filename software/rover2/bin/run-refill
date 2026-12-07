@@ -9,6 +9,9 @@
 source /opt/ros/humble/setup.bash
 export ROS_DOMAIN_ID=20
 export FASTRTPS_DEFAULT_PROFILES_FILE=/etc/fpms/fastdds_udp_only.xml
+# 2026-12-03 operator SLEEP (DOZE / DEEP SLEEP buttons): a run wakes Rover 2 - doze: CPU full speed now; deep: LiDAR +
+# camera power on, waits for fresh scans (~4 s). The stopped programs come back after the run. Awake = one file test.
+[ "${1:-}" = --go ] && [ -e /run/fpms-sleep/state ] && sudo -n /usr/local/bin/fpms-sleep wake-mission
 export FPMS_TURN_SPIN_SPEED="${FPMS_TURN_SPIN_SPEED:-80}"  # 2026-11-27: slower turns (verified refill)
 cd "$HOME/fpms_rover2" || exit 1
 case "$1" in

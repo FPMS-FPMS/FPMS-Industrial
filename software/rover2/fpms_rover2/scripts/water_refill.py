@@ -171,6 +171,12 @@ POLL_S = 0.1
 MIN_PUMP_S = 1.0
 RAMP_S = 1.05                # fw v8.8 kickOn: 3 x (200 ms on + 150 ms off) before the pump runs continuously (v8.7 soft ramp was 0.4)
 PUMP_TRIES = 2
+# 2026-12-02 operator ("run water refill again, prime pump kickstart it"): the refill pump was silent twice that day with
+# its pin HIGH. Kick-start it IN THE WATER before the measured refill: KICK_PULSES short starts, each opening with the
+# board's 3 x 200 ms kicks (fw v8.8) + KICK_ON_S on, KICK_REST_S apart. FPMS_REFILL_KICKS=0 turns it off.
+KICK_PULSES = int(os.environ.get("FPMS_REFILL_KICKS", "3"))
+KICK_ON_S = 0.3
+KICK_REST_S = 1.5
 SETTLE_S = 1.5             # let the wetted probe decay before reading "after"
 WATERD = "http://127.0.0.1:8087"
 
@@ -417,6 +423,24 @@ def refill(log):
     # firmware v8.5 (radio off) is the latch fix now. Off unless FPMS_DEEPRST=1.
     if os.environ.get("FPMS_DEEPRST") == "1":
         deep_restart(log)
+    # 2026-12-02: kick-start (see KICK_PULSES). refill() runs only with the tube down at the bowl - never dry.
+    for k in range(1, KICK_PULSES + 1):
+        try:
+            waterd("/refill?max=%.2f" % (RAMP_S + KICK_ON_S), method="POST")
+        except Exception as e:                # noqa: BLE001
+            log("  kick-start %d/%d failed: %s - on to the refill" % (k, KICK_PULSES, e))
+            break
+        t_k, seen = time.time(), False
+        while time.time() - t_k < RAMP_S + KICK_ON_S + 1.0:
+            time.sleep(POLL_S)
+            s = water_status() or {}
+            if s.get("refill") in (1, True, "1"):
+                seen = True
+            if time.time() - t_k > 0.3 and not (s.get("refill_run") or {}).get("active"):
+                break
+        log("  kick-start %d/%d: %.1f s (board kicks 3 x 0.2 s, then %.1f s on) - pin %s"
+            % (k, KICK_PULSES, RAMP_S + KICK_ON_S, KICK_ON_S, "ON" if seen else "not seen ON"))
+        time.sleep(KICK_REST_S)
     before_pump = water_status() or before
     # 2026-10-30 19:10: this used to re-zero the strip to the count whenever they disagreed. The board
     # said 100 % and was RIGHT, the count said 10 % and was wrong, and it overfilled the tank. The strip
@@ -544,6 +568,83 @@ LEG_FIX_AGREE_MM = 30.0     # 2026-11-22 18:49: was 50 (38 mm apart passed and d
 LEG_FIX_TRIES = 2            # 6b: square the back-out leg on the live pose before the turn
 HOME_FIX_TRIES = 3           # closed-loop: move, re-read the live pose, again (the carpet eats ~1/3 of a reverse)
 
+# 2026-12-02 operator: "it stopped 200mm too far" - short of the bowl AND ~150 mm left of HOME. The fixed turn 80 +
+# forward 140 was tuned for the 11-29 bowl; the bowl moves. Now the operator puts the rover AT the water once
+# (water_refill.py --set-spot saves its live pose) and the refill STEERS there on the live pose, and back onto HOME
+# on it. No spot saved / no live fix = the old fixed turn + forward.
+SPOT_FILE = os.path.expanduser(os.environ.get("FPMS_REFILL_SPOT", "~/.fpms_refill_spot.json"))
+SPOT_OK_MM = 40.0            # this close along the heading = at the water (the drive's cut floor is 40)
+SPOT_TRIES = 2               # closed-loop corrections after the approach
+SPOT_FACE_DEG = 4.0          # turn to the saved heading at the water only beyond this
+SPOT_PUMP_MAX_MM = 80.0      # further than this from the spot = the tube may miss the bowl -> no pump (NEVER dry)
+SPOT_MAX_MM = 900.0          # a spot further than this from the turn = a wrong file or pose -> the fixed turn + forward
+# 2026-12-04 operator "make sure rover water refill for r2 is good and never fails". The 15:43 refill did not pump: after
+# the +102 deg turn the live pose put the spot -20.3 deg off the nose, the 20 deg gate called the pose wrong, it drove
+# 433 mm on that line and stopped 150 mm beside the spot (the pose WAS right - it agreed at the water and on the way home).
+SPOT_AIM_MAX_DEG = 45.0      # after the turn: a miss up to this is corrected when TWO fresh scan fixes agree on it
+SPOT_AIM_AGREE_DEG = 5.0     # ...to within this
+SPOT_REAPPROACH_MM = 60.0    # at the water further than this from the spot: back out, re-aim on the live pose, drive in again
+REAPPROACH_TRIES = 2
+REAPPROACH_BACK_MM = 250.0   # how far it backs out before re-aiming (lever for the side error)
+FIX_FRESH_S = 2.0            # a live fix older than this is not used to move (fpms_pose fix_age_s)
+HOME_DONE_MM = 60.0          # 7c: on HOME = within this (m1_simple START_OK_MM) ...
+HOME_DONE_DEG = 5.0          # ...and this (its square-up)
+
+
+def load_spot():
+    """The saved water spot (x_mm, y_mm, h_deg) in the live-pose frame, or None."""
+    try:
+        with open(SPOT_FILE) as f:
+            d = json.load(f)
+        return float(d["x_mm"]), float(d["y_mm"]), float(d["h_deg"])
+    except Exception:                         # noqa: BLE001 - no file / bad file = the fixed approach
+        return None
+
+
+def pose_best(node, chassis, wait_s=3.0):
+    """fpms_pose's best pose: a fresh scan fix if one comes within wait_s, else its wheels+gyro pose since the last
+    fix. 2026-12-02 17:19: the refill fell back to the fixed approach when the node refused a fix (134 mm from its
+    wheels+gyro, bound 129) right after the drive onto HOME. Returns (xy, h, fixed, text); xy None = never placed."""
+    from std_msgs.msg import String
+    got = {}
+    sub = node.create_subscription(String, "/fpms/pose/status", lambda m: got.__setitem__("d", m.data), 10)
+    t = time.time(); d = None
+    try:
+        while time.time() - t < wait_s:
+            chassis.pump(0.1)
+            if "d" not in got:
+                continue
+            try:
+                d = json.loads(got.pop("d"))
+            except Exception:                 # noqa: BLE001
+                continue
+            age = d.get("fix_age_s")
+            if (d.get("fix") or {}).get("ok") and isinstance(age, (int, float)) and age <= FIX_FRESH_S:
+                break
+    finally:
+        node.destroy_subscription(sub)
+    if d is None:
+        return None, None, False, "no pose message from fpms_pose"
+    age = d.get("fix_age_s")
+    if not isinstance(age, (int, float)):
+        return None, None, False, "fpms_pose has never placed itself"
+    xy, h = (float(d["x_mm"]), float(d["y_mm"])), float(d["h_deg"])
+    fixed = bool((d.get("fix") or {}).get("ok")) and age <= FIX_FRESH_S
+    return xy, h, fixed, "pose (%.0f, %.0f) h %+.1f - %s" % (
+        xy[0], xy[1], h, "scan fix" if fixed else "NO fresh scan fix (%s, last fix %.0f s ago): its wheels+gyro"
+        % ((d.get("fix") or {}).get("why"), age))
+
+
+def _bearing(frm, to):
+    return math.degrees(math.atan2(to[1] - frm[1], to[0] - frm[0]))
+
+
+def _along_lat(frm, h_deg, to):
+    """(along, left) mm of `to` from `frm` seen along heading h_deg: +along = ahead, +left = to my left."""
+    dx, dy = to[0] - frm[0], to[1] - frm[1]
+    c, s = math.cos(math.radians(h_deg)), math.sin(math.radians(h_deg))
+    return dx * c + dy * s, -dx * s + dy * c
+
 
 BACKOFF_FLOOR_HALF_MM = G.BODY_HALF_MM + 20.0   # 2026-11-22: the back-off retraces its own approach line - body + 20 mm
 TURN_FRONT_SWING_MM = 39.0   # 2026-11-22: a front corner sweeps hypot(200,130)-200 beyond the nose in a turn in place
@@ -627,7 +728,8 @@ def pose_at_home(node, chassis, wait_s=4.0, any_heading=False):
                 d = json.loads(got.pop("d"))
             except Exception:
                 continue
-            if (d.get("fix") or {}).get("ok"):
+            age = d.get("fix_age_s")
+            if (d.get("fix") or {}).get("ok") and not (isinstance(age, (int, float)) and age > FIX_FRESH_S):
                 break
     finally:
         node.destroy_subscription(sub)
@@ -635,6 +737,9 @@ def pose_at_home(node, chassis, wait_s=4.0, any_heading=False):
         return False, "no pose message from fpms_pose"
     if not (d.get("fix") or {}).get("ok"):
         return False, "no scan fix (%s)" % (d.get("fix") or {}).get("why")
+    age = d.get("fix_age_s")
+    if isinstance(age, (int, float)) and age > FIX_FRESH_S:       # 2026-12-02: e.g. the LiDAR after a pump spike
+        return False, "the scan fix is %.1f s old (over %.1f)" % (age, FIX_FRESH_S)
     x, y, h = float(d["x_mm"]), float(d["y_mm"]), float(d["h_deg"])
     global LIVE_H
     LIVE_H, LIVE_XY = h, (x, y)
@@ -642,6 +747,53 @@ def pose_at_home(node, chassis, wait_s=4.0, any_heading=False):
     ok = dist <= HOME_POSE_MM and (any_heading or abs(dh) <= HOME_POSE_DEG)
     return ok, "(%.0f, %.0f) h %+.1f - %.0f mm / %+.1f deg from HOME%s" % (
         x, y, h, dist, dh, "" if ok else " - NOT at HOME")
+
+
+def _set_spot(log):
+    """Save the live pose (median of up to 6 fresh fixes) as the water spot. Never arms or moves anything."""
+    rclpy.init()
+    node = R.RoverNode()
+    chassis = R.Chassis(node, log=log)
+    try:
+        chassis.pump(1.0)
+        reads = []
+        for _ in range(6):
+            pose_at_home(node, chassis, wait_s=3.0, any_heading=True)
+            if LIVE_XY is not None and LIVE_H is not None:
+                reads.append((LIVE_XY[0], LIVE_XY[1], LIVE_H))
+            chassis.pump(0.3)
+        if len(reads) < 3:
+            log("WATER SPOT NOT SAVED: only %d live pose fix(es) in 6 tries - is fpms_pose running?" % len(reads))
+            return 1
+        xs, ys = sorted(r[0] for r in reads), sorted(r[1] for r in reads)
+        x, y = xs[len(xs) // 2], ys[len(ys) // 2]
+        h = math.degrees(math.atan2(sum(math.sin(math.radians(r[2])) for r in reads),
+                                    sum(math.cos(math.radians(r[2])) for r in reads)))
+        old = load_spot()
+        rec = {"x_mm": round(x, 1), "y_mm": round(y, 1), "h_deg": round(h, 1),
+               "set": time.strftime("%Y-%m-%d %H:%M:%S") + " water_refill.py --set-spot, %d live reads, spread %.0f x %.0f mm"
+                      % (len(reads), xs[-1] - xs[0], ys[-1] - ys[0])}
+        if os.path.exists(SPOT_FILE):
+            os.replace(SPOT_FILE, SPOT_FILE + ".prev")
+        with open(SPOT_FILE + ".tmp", "w") as f:
+            json.dump(rec, f)
+        os.replace(SPOT_FILE + ".tmp", SPOT_FILE)
+        log("WATER SPOT SAVED: (%.0f, %.0f) facing %+.1f - %d live reads, spread %.0f x %.0f mm  [%s]"
+            % (x, y, h, len(reads), xs[-1] - xs[0], ys[-1] - ys[0], SPOT_FILE))
+        if old is not None:
+            log("  (was (%.0f, %.0f) facing %+.1f - kept as %s.prev)" % (old[0], old[1], old[2], SPOT_FILE))
+        d, dh = G.dist_mm((x, y), G.HOME_XY), G.diff_deg(h, G.HOME_HEADING_DEG)
+        log("  that is %.0f mm from HOME, turned %+.1f deg from HOME's heading" % (d, dh))
+        return 0
+    finally:
+        try:
+            node.destroy_node()
+        except Exception:                     # noqa: BLE001
+            pass
+        try:
+            rclpy.shutdown()
+        except Exception:                     # noqa: BLE001
+            pass
 
 
 def main():
@@ -674,6 +826,11 @@ def main():
                          "quick checks, turn from the heading it arrived with straight to the bowl")
     ap.add_argument("--back-mm", type=float, default=BACK_MM,
                     metavar="MM", help="return leg (default %.0f)" % BACK_MM)
+    ap.add_argument("--set-spot", action="store_true",
+                    help="2026-12-02: the rover is AT the water, where the tube drops into the bowl: save its live pose "
+                         "as the water spot (%s). Moves nothing." % SPOT_FILE)
+    ap.add_argument("--no-spot", action="store_true",
+                    help="ignore the saved water spot: the fixed turn + forward")
     a = ap.parse_args()
 
     REFILL_MAX_S = a.max_s
@@ -688,6 +845,9 @@ def main():
         stamp = "%s %6.1fs " % (time.strftime("%H:%M:%S"), time.time() - t0)
         for line in msg.split("\n"):
             print(stamp + line, flush=True)
+
+    if a.set_spot:
+        return _set_spot(log)
 
     log("ESP32 WATER SENSOR")
     w = water_status(log) if a.chain else read_sensor(log)   # chain: one read, no 2 s of samples
@@ -718,17 +878,24 @@ def main():
         blocked, lwhy = lidar_health.check(chassis)
         log("  LIDAR: %s" % lwhy)
         if blocked and a.run:
-            log("REFUSING: NOT moving - I cannot see ahead.")
-            return 1
+            # 2026-12-02 operator ("no errors that stop it from moving"): lidar_health already waited up to 20 s
+            log("  the LiDAR view is still blocked after the wait - DRIVING ANYWAY (every leg is guarded live)")
         # 2026-10-26: the refill drives RELATIVE to HOME (turn 90, 160 mm to the bowl),
         # so it must start at HOME. Cortex now lets it start when the rover's live
         # pose says HOME (after a carry + Reset Pose) - check it here too.
         hp, hwhy = pose_at_home(node, chassis, wait_s=10.0, any_heading=a.chain)
         log("  POSE: %s" % hwhy)
         if not hp and a.run and not a.return_only and not a.force:   # 2026-11-22: return-only starts AT the water
-            log("REFUSING: NOT moving - my live position is not fixed at HOME. Put me on HOME "
-                "facing forward and press Reset Pose, then run again.")
-            return 1
+            # 2026-12-02 ROADMAP STEP 6 (operator: never refuse on pose). Was "REFUSING: NOT moving - not fixed at HOME".
+            # The refill drives relative to HOME, so get there first: M1 SIMPLE's A* in reverse + square up, then refill.
+            log("  NOT on HOME - NOT refusing: driving onto HOME first, then the refill")
+            rc_h = _run_home([sys.executable, "-u", "scripts/m1_simple.py", "--run", "--to-home"],
+                             os.path.expanduser("~/m2-flawless/fpms_rover2"))
+            log("  TO HOME first: finished (exit %s)" % rc_h)
+            hp, hwhy = pose_at_home(node, chassis, wait_s=10.0, any_heading=a.chain)
+            log("  POSE: %s" % hwhy)
+            if not hp:
+                log("  still not on HOME - refilling from here anyway (step 6: never refuse on pose)")
         if a.chain:                          # the mission that just ran checked all of this
             ok, notes = True, []
         else:
@@ -737,6 +904,16 @@ def main():
             log("  notes: %s" % "; ".join(notes))
         ok_servo = servo_ready(node, log)
         if not ok_servo:
+            # 2026-12-02: heal before refusing - fpms-stm32-bridge owns the tube servo (11-30 it dropped out of ROS)
+            log("  nothing subscribes to %s - restarting fpms-stm32-bridge once (nothing is moving yet)" % SERVO_TOPIC)
+            R._heal_restart("fpms-stm32-bridge", log)
+            t_s = time.time()
+            while not ok_servo and time.time() - t_s < 15.0:
+                chassis.pump(0.5)
+                ok_servo = node.count_subscribers(SERVO_TOPIC) > 0
+            log("  %s: %s" % (SERVO_TOPIC, "back after the restart" if ok_servo else "STILL nobody subscribed"))
+        if not ok_servo:
+            # KEPT (operator rule: NEVER run a pump dry) - without the tube in the water the refill pump runs dry
             log("")
             log("REFUSING: nothing subscribes to %s, so the tube CANNOT"
                 % SERVO_TOPIC)
@@ -767,12 +944,25 @@ def main():
                 % ("%.0fmm" % ahead if ahead else "clear past 2000mm"))
             log("  a %.0fmm leg needs %.0fmm of it" % (FORWARD_MM, need))
 
+        spot = None if a.no_spot else load_spot()
+        if spot is not None:
+            log("  WATER SPOT: (%.0f, %.0f) facing %+.1f - the refill steers there on the live pose" % spot)
+            if LIVE_XY is not None:
+                log("    from here: %.0f mm away, bearing %+.1f (a turn of %+.1f from my heading %+.1f)"
+                    % (G.dist_mm(LIVE_XY, spot[:2]), _bearing(LIVE_XY, spot[:2]),
+                       G.diff_deg(_bearing(LIVE_XY, spot[:2]), LIVE_H), LIVE_H))
+        else:
+            log("  WATER SPOT: %s - the fixed turn %.0f + forward %.0f (put me at the water, then --set-spot)"
+                % ("ignored (--no-spot)" if a.no_spot else "none saved", TURN_DEG, FORWARD_MM))
+
         log("")
         log("PRE-FLIGHT OK")
         if not a.run:
             log("(check only - nothing moved. --run to do it.)")
             return 0
 
+        global _ARMED_ONCE
+        _ARMED_ONCE = True                   # 2026-12-02: from here on, an early stop drives home (see _never_strand)
         if not act.arm(True):
             log("could not arm")
             return 1
@@ -789,6 +979,7 @@ def main():
         # down 5. backwards 6. home. NO OTHER MOVEMENTS FROM ARM, ONLY THOSE TWO." The arm
         # moves exactly twice - step 1b (all the way up) and step 3 (all the way down) -
         # never at the start, never after the refill, never at the end (not even on a stop).
+        spot_mode, d_spot = False, None         # 2026-12-02: steering to the saved water spot on the live pose
         if a.return_only:
             # 2026-11-22 operator "it SHOULD autonomously drive home": start AT the water, facing it
             pose_at_home(node, chassis, any_heading=True)
@@ -829,16 +1020,36 @@ def main():
                     log("   ABORTING: could not make room to turn.")
                     return 1
             log("")
-            log("1. turn %.0f LEFT" % TURN_DEG)
             _ok_b, _txt_b = pose_at_home(node, chassis, any_heading=True)      # 2026-11-22: live heading BEFORE the turn
             h_live0 = LIVE_H if _ok_b or LIVE_XY is not None else None
-            if a.chain:
+            turn_rel = TURN_DEG
+            if spot is not None:
+                bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                if bxy is None:
+                    log("   no pose at all (%s) - the fixed turn + forward instead of the water spot" % btxt)
+                else:
+                    d_sp = G.dist_mm(bxy, spot[:2])
+                    if d_sp <= SPOT_MAX_MM:
+                        spot_mode = True
+                        turn_rel = G.diff_deg(_bearing(bxy, spot[:2]), bh)
+                        log("1. turn %+.1f to face the water spot (%.0f, %.0f), %.0f mm away - %s"
+                            % (turn_rel, spot[0], spot[1], d_sp, btxt))
+                    else:
+                        log("   the water spot is %.0f mm from here (over %.0f) - a wrong pose or spot file: the fixed"
+                            " approach" % (d_sp, SPOT_MAX_MM))
+            if not spot_mode:
+                log("1. turn %.0f LEFT" % TURN_DEG)
+            h_t0 = pose.heading
+            if spot_mode:
+                ok1, got, why = turn.by(turn_rel, "turn to the water spot", tol=TURN_TOL_DEG, allow_arc=False)
+            elif a.chain:
                 ok1, got, why = turn.to_bearing(h0 + TURN_DEG, "turn to the water", tol=TURN_TOL_DEG, allow_arc=False)
             else:
                 ok1, got, why = turn.by(+TURN_DEG, "turn left", tol=TURN_TOL_DEG, allow_arc=False)
             log("   %s (%s), heading %+.1f" % ("ok" if ok1 else "SHORT", why, got))
             if not ok1:
-                ok1, got, why = _turn_with_room(turn, drive, h0 + TURN_DEG, "turn to the water")
+                ok1, got, why = _turn_with_room(turn, drive, (h_t0 + turn_rel) if spot_mode else (h0 + TURN_DEG),
+                                                "turn to the water")
             if not ok1:
                 log("   ABORTING before the water: a short turn puts the tube")
                 log("   beside the tank, not in it.")
@@ -849,7 +1060,39 @@ def main():
                 log("   turned back to %+.1f: %s" % (h0, "ok" if okb else whyb))
                 return 1
             # 2026-11-22 operator "it underturned by 5 degrees": check the turn on the LIVE pose (as the way back does)
-            if h_live0 is not None:
+            if spot_mode:
+                bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                if bxy is not None:
+                    miss = G.diff_deg(_bearing(bxy, spot[:2]), bh)
+                    if LIVE_FIX_MAX_DEG < abs(miss) <= SPOT_AIM_MAX_DEG and _bfix:
+                        # 2026-12-04: a big miss is real when a second fresh scan fix agrees (15:43: -20.3, not corrected,
+                        # it arrived 150 mm beside the spot and could not pump)
+                        chassis.stop(); chassis.pump(0.6)
+                        bxy2, bh2, bfix2, btxt2 = pose_best(node, chassis)
+                        miss2 = G.diff_deg(_bearing(bxy2, spot[:2]), bh2) if bxy2 is not None else None
+                        if bfix2 and miss2 is not None and abs(miss2 - miss) <= SPOT_AIM_AGREE_DEG:
+                            okc, _, whyc = turn.by(miss2, "finish the turn to the water spot (two fixes agree)",
+                                                   tol=TURN_TOL_DEG, allow_arc=False)
+                            if not okc:
+                                okc, _, whyc = _turn_with_room(turn, drive, bh2 + miss2, "finish the turn to the water spot")
+                            log("   %s: the spot is %+.1f deg off my nose (a second fresh fix says %+.1f) - turned it: %s"
+                                % (btxt, miss, miss2, "ok" if okc else whyc))
+                        else:
+                            log("   %s: the spot is %+.1f deg off my nose, a second fix says %s - they disagree: NOT "
+                                "correcting (the re-approach at the water catches it)"
+                                % (btxt, miss, "nothing" if miss2 is None else "%+.1f" % miss2))
+                    elif abs(miss) > LIVE_FIX_MAX_DEG:
+                        log("   %s: the spot is %+.1f deg off my nose - over %.0f, the pose is wrong: NOT correcting"
+                            % (btxt, miss, LIVE_FIX_MAX_DEG))
+                    elif abs(miss) > TURN_TOL_DEG:
+                        okc, _, whyc = turn.by(miss, "finish the turn to the water spot", tol=TURN_TOL_DEG,
+                                               allow_arc=False)
+                        log("   %s: the spot was %+.1f deg off my nose - turned it: %s" % (btxt, miss, "ok" if okc else whyc))
+                    else:
+                        log("   %s: the spot is %+.1f deg off my nose - good" % (btxt, miss))
+                else:
+                    log("   no pose after the turn (%s) - keeping the gyro turn" % btxt)
+            elif h_live0 is not None:
                 pose_at_home(node, chassis, any_heading=True)
                 if LIVE_XY is not None and LIVE_H is not None:
                     real = G.diff_deg(LIVE_H, h_live0)
@@ -874,32 +1117,154 @@ def main():
             time.sleep(SERVO_FULL_SETTLE_S)
 
             log("")
-            log("2. forward %.0fmm" % FORWARD_MM)
-            ok2, moved, why = drive.go(FORWARD_MM, label="approach the water", no_obstacle_guard=True)
+            approach_mm, t0_xy = FORWARD_MM, None
+            if spot_mode:
+                bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                if bxy is not None:
+                    t0_xy = bxy
+                    al, lt = _along_lat(bxy, bh, spot[:2])
+                    approach_mm = max(0.0, al)
+                    log("2. forward %.0fmm to the water spot (it is %.0f mm to my %s) - %s"
+                        % (approach_mm, abs(lt), "left" if lt > 0 else "right", btxt))
+                else:
+                    log("2. forward %.0fmm (no pose after the turn: %s - the fixed approach)" % (FORWARD_MM, btxt))
+            else:
+                log("2. forward %.0fmm" % FORWARD_MM)
+            if approach_mm < 20.0:
+                ok2, moved, why = True, 0.0, "completed"
+            else:
+                ok2, moved, why = drive.go(approach_mm, label="approach the water", no_obstacle_guard=True)
             log("   moved %.0fmm (%s)" % (moved, why))
             fwd_moved = moved
             no_reach = False
             if not ok2:
-                if "stalled" in str(why) and fwd_moved >= FORWARD_MM - STALL_AT_WATER_MM:
+                if "stalled" in str(why) and fwd_moved >= approach_mm - STALL_AT_WATER_MM:
                     # 2026-11-22: pressing on the bowl's stand at the end of the approach = AT the water
                     log("   stalled %.0f mm in (within %.0f of %.0f): against the bowl's stand - AT the water"
-                        % (fwd_moved, STALL_AT_WATER_MM, FORWARD_MM))
+                        % (fwd_moved, STALL_AT_WATER_MM, approach_mm))
                     why = "completed"
                 else:
                     # 2026-11-22: was "ABORTING" + exit right here - stranded beside the water with the arm up
                     log("   did not reach the water (%s) - NOT pumping; backing out %.0f mm and going HOME" % (why, fwd_moved))
                     no_reach = True
 
+            if spot_mode and not no_reach:
+                # 2026-12-02: face the saved heading, then square the distance to the spot on the live pose
+                bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                if bxy is not None:
+                    dh = G.diff_deg(spot[2], bh)
+                    if abs(dh) > SPOT_FACE_DEG:
+                        okf, _, whyf = turn.by(dh, "face the water (saved heading %+.1f)" % spot[2], tol=TURN_TOL_DEG,
+                                               allow_arc=False)
+                        log("   turned %+.1f to the saved heading: %s" % (dh, "ok" if okf else whyf))
+                for s_try in range(1, SPOT_TRIES + 2):
+                    bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                    if bxy is None:
+                        log("   at the water (%d): no pose (%s) - keeping the drive" % (s_try, btxt))
+                        break
+                    al, lt = _along_lat(bxy, bh, spot[:2])
+                    d_spot = G.dist_mm(bxy, spot[:2])
+                    log("   at the water (%d): %s - the spot is %.0f mm %s, %.0f mm %s (%.0f mm away)"
+                        % (s_try, btxt, abs(al), "ahead" if al > 0 else "behind",
+                           abs(lt), "left" if lt > 0 else "right", d_spot))
+                    if abs(al) < SPOT_OK_MM or s_try > SPOT_TRIES:
+                        break
+                    if al > 0:
+                        _okc, mvc, whyc = drive.go(al, label="closer to the water", no_obstacle_guard=True)
+                    else:
+                        _okc, mvc, whyc = drive.go(-al, reverse=True, label="back to the water spot",
+                                                   floor_half_mm=BACKOFF_FLOOR_HALF_MM)
+                    log("   moved %.0f mm %s (%s)" % (mvc, "forward" if al > 0 else "back", whyc))
+                    chassis.stop(); chassis.pump(0.5)
+                if t0_xy is not None and bxy is not None:
+                    fwd_moved = G.dist_mm(t0_xy, bxy)           # the back-off retraces THIS (live), not the wheel count
+                    log("   from the turn to here: %.0f mm on the live pose (the wheels said %.0f)" % (fwd_moved, moved))
+                # 2026-12-04 operator "never fails": off the spot = back out, re-aim on the live pose, drive in again
+                for ra in range(1, REAPPROACH_TRIES + 1):
+                    if bxy is None or d_spot is None or d_spot <= SPOT_REAPPROACH_MM:
+                        break
+                    al, lt = _along_lat(bxy, bh, spot[:2])
+                    log("   RE-APPROACH %d of %d: %.0f mm from the water spot (%.0f mm %s of my line) - backing out "
+                        "%.0f mm, re-aiming on the live pose, driving in again (the tube stays up)"
+                        % (ra, REAPPROACH_TRIES, d_spot, abs(lt), "left" if lt > 0 else "right", REAPPROACH_BACK_MM))
+                    _okr, mvr, whyr = drive.go(REAPPROACH_BACK_MM, reverse=True, label="re-approach: back out",
+                                               floor_half_mm=BACKOFF_FLOOR_HALF_MM)
+                    log("   backed out %.0f mm (%s)" % (mvr, whyr))
+                    chassis.stop(); chassis.pump(0.5)
+                    bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                    if bxy is None:
+                        log("   re-approach: no pose (%s) - stopping the re-approach" % btxt)
+                        d_spot = None
+                        break
+                    miss = G.diff_deg(_bearing(bxy, spot[:2]), bh)
+                    if abs(miss) > TURN_TOL_DEG:
+                        okr, _, whyr = turn.by(miss, "re-aim at the water spot", tol=TURN_TOL_DEG, allow_arc=False)
+                        if not okr:
+                            okr, _, whyr = _turn_with_room(turn, drive, bh + miss, "re-aim at the water spot")
+                        log("   re-aimed %+.1f deg at the spot (%s): %s" % (miss, btxt, "ok" if okr else whyr))
+                        chassis.stop(); chassis.pump(0.5)
+                        bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                        if bxy is None:
+                            d_spot = None
+                            break
+                    t0_xy = bxy
+                    al, lt = _along_lat(bxy, bh, spot[:2])
+                    log("   re-approach: forward %.0f mm (the spot is %.0f mm %s of my line) - %s"
+                        % (max(0.0, al), abs(lt), "left" if lt > 0 else "right", btxt))
+                    if al >= 20.0:
+                        _okr, mvr, whyr = drive.go(al, label="re-approach the water", no_obstacle_guard=True)
+                        log("   moved %.0f mm (%s)" % (mvr, whyr))
+                    chassis.stop(); chassis.pump(0.5)
+                    bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                    if bxy is not None and abs(G.diff_deg(spot[2], bh)) > SPOT_FACE_DEG:
+                        dh = G.diff_deg(spot[2], bh)
+                        okf, _, whyf = turn.by(dh, "face the water (saved heading %+.1f)" % spot[2], tol=TURN_TOL_DEG,
+                                               allow_arc=False)
+                        log("   turned %+.1f to the saved heading: %s" % (dh, "ok" if okf else whyf))
+                        chassis.stop(); chassis.pump(0.5)
+                    for s_try in range(1, SPOT_TRIES + 2):
+                        bxy, bh, _bfix, btxt = pose_best(node, chassis)
+                        if bxy is None:
+                            break
+                        al, lt = _along_lat(bxy, bh, spot[:2])
+                        d_spot = G.dist_mm(bxy, spot[:2])
+                        log("   at the water (re-approach %d, %d): %s - the spot is %.0f mm %s, %.0f mm %s (%.0f mm away)"
+                            % (ra, s_try, btxt, abs(al), "ahead" if al > 0 else "behind",
+                               abs(lt), "left" if lt > 0 else "right", d_spot))
+                        if abs(al) < SPOT_OK_MM or s_try > SPOT_TRIES:
+                            break
+                        if al > 0:
+                            _okc, mvc, whyc = drive.go(al, label="closer to the water", no_obstacle_guard=True)
+                        else:
+                            _okc, mvc, whyc = drive.go(-al, reverse=True, label="back to the water spot",
+                                                       floor_half_mm=BACKOFF_FLOOR_HALF_MM)
+                        log("   moved %.0f mm %s (%s)" % (mvc, "forward" if al > 0 else "back", whyc))
+                        chassis.stop(); chassis.pump(0.5)
+                    if t0_xy is not None and bxy is not None:
+                        fwd_moved = G.dist_mm(t0_xy, bxy)
+                        log("   from the re-aim to here: %.0f mm on the live pose" % fwd_moved)
+
             # 2026-11-21 audit: nothing senses the bowl (under the LiDAR plane). A SHORT approach may leave the tube beside
             # it: pumping then runs the refill pump dry, and Cortex would still reset the spray count to 0.
-            short = FORWARD_MM - fwd_moved
+            short = approach_mm - moved
             clean = str(why).strip() == "completed"       # 2026-11-22: a COMPLETED approach is at the water (A)
-            if short > APPROACH_TOL_MM and clean:
-                log("   approach completed: measured %.0f of %.0f mm (the wheel scale re-learns; not blocked) - pumping"
-                    % (fwd_moved, FORWARD_MM))
-            if no_reach or (short > APPROACH_TOL_MM and not clean):
-                log("   NOT PUMPING: the approach stopped %.0f mm short of %.0f (tolerance %.0f) - the tube may be beside the"
-                    " bowl. No pump, going home, spray count KEPT." % (short, FORWARD_MM, APPROACH_TOL_MM))
+            far = spot_mode and d_spot is not None and d_spot > SPOT_PUMP_MAX_MM
+            if spot_mode and d_spot is not None:
+                short_bad = far                           # 2026-12-02: the live pose decides, not the wheel count
+                if not far and not no_reach:
+                    log("   AT THE WATER: %.0f mm from the saved spot (%s) - pumping" % (d_spot, btxt))
+            else:
+                short_bad = short > APPROACH_TOL_MM and not clean
+                if short > APPROACH_TOL_MM and clean:
+                    log("   approach completed: measured %.0f of %.0f mm (the wheel scale re-learns; not blocked) - pumping"
+                        % (moved, approach_mm))
+            if no_reach or short_bad:
+                if far:
+                    log("   NOT PUMPING: the live pose puts me %.0f mm from the water spot (over %.0f) - the tube may miss"
+                        " the bowl (never run the pump dry). Going home, spray count KEPT." % (d_spot, SPOT_PUMP_MAX_MM))
+                else:
+                    log("   NOT PUMPING: the approach stopped %.0f mm short of %.0f (tolerance %.0f) - the tube may be beside"
+                        " the bowl. No pump, going home, spray count KEPT." % (short, approach_mm, APPROACH_TOL_MM))
                 set_servo(chassis, pub, SERVO_DEPLOY, log)      # same end state as a normal refill (arm down)
                 time.sleep(SERVO_FULL_SETTLE_S)
                 pumped = False
@@ -984,30 +1349,32 @@ def main():
         # so the turn and 7b only have the forward/back left to fix. +x is right; forward here goes to -x.
         for leg_try in range(1, LEG_FIX_TRIES + 1):
             hp6, hwhy6 = pose_at_home(node, chassis, any_heading=True)
-            if LIVE_XY is None or LIVE_H is None or abs(G.diff_deg(180.0, LIVE_H)) > 15.0:
-                log("   6b: no usable live pose facing the water (%s) - not correcting" % hwhy6)
+            if LIVE_XY is None or LIVE_H is None:
+                log("   6b: no live pose fix (%s) - not correcting here (7c squares it up on HOME)" % hwhy6)
+                break
+            c6 = math.cos(math.radians(LIVE_H))
+            if abs(c6) < 0.5:
+                log("   6b: heading %+.1f does not run along HOME's x line - not correcting here (7c does)" % LIVE_H)
                 break
             dx = LIVE_XY[0] - G.HOME_XY[0]
             dx_est = pose.xy[0] - G.HOME_XY[0]
             log("   6b (%d): %.0f mm %s of HOME (my own estimate: %.0f mm %s)" % (leg_try, abs(dx), "RIGHT" if dx > 0 else "left",
                                                                          abs(dx_est), "RIGHT" if dx_est > 0 else "left"))
-            # 2026-11-22: a live pose ~80 mm wrong drove it back to the water - both must agree before 6b moves
-            if abs(dx - dx_est) > LEG_FIX_AGREE_MM or dx * dx_est <= 0:
-                log("   6b: the live pose and my own estimate disagree (%.0f vs %.0f mm) - not correcting" % (dx, dx_est))
+            # 2026-12-02 operator "200mm too far from home": 6b refused (live 141 mm vs wheels 25 mm) and the LIVE pose was
+            # right - the back-off had slipped, and it ended ~150 mm left of HOME. The live pose (placed on the saved map
+            # at boot, fresh fix only) now decides; the wheel estimate is only logged. (Was: both must agree, 11-22.)
+            t6 = -dx / c6                       # along my heading, + = forward. Facing -x (c6 = -1): RIGHT of HOME = forward
+            if abs(t6) < LEG_FIX_MIN_MM:
                 break
-            # 2026-11-22 18:49: the live pose said 51, my estimate 13, and it moved 45 (out of the arena) - move the SMALLER
-            dx = dx if abs(dx) <= abs(dx_est) else dx_est
-            if abs(dx) < LEG_FIX_MIN_MM:
+            if abs(t6) > HOME_FIX_MAX_MM:
+                log("   6b: %.0f mm is more than this leg can be off - not guessing here (7c drives onto HOME)" % abs(t6))
                 break
-            if abs(dx) > HOME_FIX_MAX_MM:
-                log("   6b: %.0f mm is more than this leg can be off - not guessing" % abs(dx))
-                break
-            if dx > 0:
-                _, mv, why6 = drive.go(dx, label="onto HOME's line")
+            if t6 > 0:
+                _, mv, why6 = drive.go(t6, label="onto HOME's line")
             else:
                 import m2_run
-                mv, why6 = m2_run.reverse_patient(chassis, -dx)
-            log("   6b: moved %.0f mm %s (%s)" % (mv, "forward" if dx > 0 else "back", why6))
+                mv, why6 = m2_run.reverse_patient(chassis, -t6)
+            log("   6b: moved %.0f mm %s (%s)" % (mv, "forward" if t6 > 0 else "back", why6))
             chassis.stop(); chassis.pump(0.5)
 
         # 7. ABSOLUTE, not a relative -90. See the module docstring.
@@ -1027,9 +1394,12 @@ def main():
             # 2026-11-22 (return-only 23:39: refused by 1 mm, 59 vs 60): make room and turn again, as turn 1 does
             _turn_with_room(turn, drive, h0, "face forward")
             off = G.diff_deg(h0, pose.heading)
+        skip_7b = False
         if abs(off) > STEP7_OK_DEG:
-            log("   NOT facing forward after 3 attempts (%+.1f deg off) - not at HOME." % off)
-            return 1
+            # 2026-12-04 operator "never fails": was "return 1" here (15:43, 11-28: something beside the rover blocked the
+            # last degrees). M1 SIMPLE's drive onto HOME (7c) makes room, reverses onto HOME and squares up + park fix.
+            log("   NOT facing forward after 3 attempts (%+.1f deg off) - 7c: M1 SIMPLE drives onto HOME" % off)
+            skip_7b = True
         if abs(off) > 2.0:
             # 2026-11-22 (B): the last few degrees refused beside the wall - go on onto HOME, never strand 10 cm out
             log("   %+.1f deg off after 3 attempts (the last degrees refused) - within %.0f: going on onto HOME"
@@ -1038,8 +1408,8 @@ def main():
         # 3.8 deg off the HOME mark (measured against the saved HOME view). Square up on
         # the LIVE pose (room scan-matched) before the straight move onto HOME.
         pose_at_home(node, chassis, any_heading=True)
-        live_ok = True
-        if LIVE_H is not None:
+        live_ok = not skip_7b
+        if LIVE_H is not None and not skip_7b:
             d_live = G.diff_deg(90.0, LIVE_H)
             # 2026-11-12 operator "ending went out of bounds": the gyro had it +0.7 deg off, the
             # live pose (scan match had just aliased) said -23.2 and it turned 23 deg off HOME.
@@ -1081,6 +1451,26 @@ def main():
                 _, moved, why = drive.go(abs(fwd), label="onto HOME")
             log("   moved %.0f mm %s (%s)" % (moved, "back" if fwd > 0 else "forward", why))
             chassis.stop(); chassis.pump(0.5)
+        # 7c. 2026-12-02 operator "too far from home": 7b only moves along HOME's forward line, so a sideways miss stayed.
+        # The live pose has the last word: still off HOME -> M1 SIMPLE's drive onto HOME (A* in reverse + square up),
+        # the same finish M1 and M2 use. The arm is not touched.
+        hp7, hwhy7 = pose_at_home(node, chassis, any_heading=True)
+        log("")
+        if LIVE_XY is None or LIVE_H is None:
+            log("7c. no live pose fix (%s) - ending on the wheel/gyro estimate" % hwhy7)
+        else:
+            d7, e7 = G.dist_mm(LIVE_XY, G.HOME_XY), G.diff_deg(90.0, LIVE_H)
+            if d7 <= HOME_DONE_MM and abs(e7) <= HOME_DONE_DEG:
+                log("7c. ON HOME by the live pose: %.0f mm / %+.1f deg" % (d7, e7))
+            else:
+                log("7c. %.0f mm / %+.1f deg from HOME on the live pose (%s) - M1 SIMPLE drives onto HOME "
+                    "(A* in reverse + square up)" % (d7, e7, hwhy7))
+                chassis.stop()
+                act.arm(False)                   # m1_simple arms the wheels itself
+                rc7 = _run_home([sys.executable, "-u", "scripts/m1_simple.py", "--run", "--to-home"],
+                                os.path.expanduser("~/m2-flawless/fpms_rover2"))
+                hp7, hwhy7 = pose_at_home(node, chassis, wait_s=6.0, any_heading=True)
+                log("   drive onto HOME finished (exit %s) - now %s" % (rc7, hwhy7))
         if not pumped and not a.return_only:
             log("REFILL FAILED: waterd did not pump (see above) - back at HOME.")
             return 1
@@ -1115,5 +1505,59 @@ def main():
             pass
 
 
+_ARMED_ONCE = False
+def _run_home(cmd, cwd, env=None, timeout=150):
+    """2026-12-02: run the drive home; never SIGKILL it. subprocess.call() answers a STOP (KeyboardInterrupt) or its
+    timeout with SIGKILL - the child's finally (motor stop + DISARM) never ran, only the bridge's 0.7 s deadman. Here
+    the child gets SIGTERM = its own STOP path, 5 s to finish, and only then a kill."""
+    import subprocess
+    p = subprocess.Popen(cmd, cwd=cwd, env=env)
+    try:
+        return p.wait(timeout=timeout)
+    except BaseException as e:                 # TimeoutExpired, KeyboardInterrupt (STOP)
+        try:
+            p.terminate()
+            p.wait(5)
+        except BaseException:                  # noqa: BLE001
+            p.kill()
+        if isinstance(e, subprocess.TimeoutExpired):
+            return 124
+        raise
+
+
+STOP_MARK = "/tmp/fpms-operator-stop"     # 2026-12-02: Cortex STOP / `rover2 stop` touch it BEFORE the SIGTERMs
+STOP_MARK_S = 120.0                        # = Cortex STOP_HOLD_S
+
+
+def operator_stop_age():
+    """Seconds since the operator last pressed STOP (the marker's age), or None if not in the last STOP_MARK_S."""
+    try:
+        age = time.time() - os.stat(STOP_MARK).st_mtime
+    except OSError:
+        return None
+    return age if age < STOP_MARK_S else None
+
+
+def _never_strand(rc):
+    """2026-12-02 operator ("check all code for any errors that stop it from moving - I don't want any"): a refill that
+    stopped early after it started driving used to leave the rover beside the water. Now: M1 SIMPLE's A* drive onto
+    HOME. The tube is NOT moved (operator 10-26: the arm moves exactly twice, never at the end, not even on a stop -
+    the 12-02 first cut stowed it; removed the same day). NEVER after STOP: SIGTERM = KeyboardInterrupt, which
+    does not reach here, and the STOP marker is checked here and again by the drive home as it starts. A latched
+    e-stop makes the drive home's pre-flight refuse by itself."""
+    if rc == 0 or not _ARMED_ONCE or "--run" not in sys.argv:
+        return rc
+    age = operator_stop_age()
+    if age is not None:
+        print("REFILL: the operator pressed STOP %.0f s ago - NOT driving home by myself" % age, flush=True)
+        return rc
+    print("\nREFILL stopped early (exit %s) - NOT staying beside the water: driving HOME (the tube stays where it is)"
+          % rc, flush=True)
+    rc_h = _run_home([sys.executable, "-u", "scripts/m1_simple.py", "--run", "--to-home"],
+                     os.path.expanduser("~/m2-flawless/fpms_rover2"), env=dict(os.environ, FPMS_AUTO_HOME="1"))
+    print("  drive home finished (exit %s)" % rc_h, flush=True)
+    return rc
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_never_strand(main()))

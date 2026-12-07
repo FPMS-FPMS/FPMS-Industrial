@@ -1,0 +1,21 @@
+#!/bin/bash
+# Rover 1 mission launcher (roadmap step 1, 2026-12-02). Cortex runs `bash ~/m3-go <m3-pursuit args>`.
+# M1/M3 --go legs go to the WARM mission (fpms-m3-warm.service, node + scans ready before the press). Exit 99 from the
+# client means nothing was started -> the EXACT cold command Cortex ran before (same env, same args).
+# Disable warm without touching Cortex: touch ~/.m3warm/off
+# 2026-12-03 sleep mode (fpms-r1-sleep): a dozing rover gets full CPU speed back IN THE BACKGROUND - the leg never
+# waits for it (a doze stops / freezes nothing; the warm missions stay ready at 1.2 GHz too). No state file = no-op.
+{ read -r _st < /run/fpms-r1-sleep/state; } 2>/dev/null
+[ "$_st" = doze ] && { sudo -n /usr/local/bin/fpms-r1-sleep wake "m3-go $*" >/dev/null 2>&1 & }
+# 2026-12-04 DEEP (operator "Build LiDAR-off deep"): the LiDAR's USB power is off - wake IN THE FOREGROUND (LiDAR on,
+# a fresh /scan + 2.3 s more for the warm start survey, ~4-8 s), then the leg goes warm as always.
+if [ "$_st" = deep ]; then
+  echo "  DEEP SLEEP: waking Rover 1 first (LiDAR power on, waiting for fresh scans)"
+  sudo -n /usr/local/bin/fpms-r1-sleep wake-mission "m3-go $*" 2>&1 | sed -u 's/^[0-9-]* [0-9:]* /  /'
+  _w=/home/ubuntu/.m3warm; case " $* " in *" HOME "*) _w=/home/ubuntu/.m3warm-home ;; esac
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e $_w/ready ] && break; sleep 0.1; done
+fi
+python3 /home/ubuntu/ros2_ws/src/fpms_rover1/scripts/m3_warm_go.py "$@"
+rc=$?
+[ "$rc" -ne 99 ] && exit "$rc"
+source /opt/ros/humble/setup.bash && source ~/ros2_ws/install/setup.bash && export ROS_DOMAIN_ID=21 && exec python3 ~/m3-pursuit "$@"
